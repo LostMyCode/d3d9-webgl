@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <unordered_set>
 #include <cmath>
+#include <unordered_map>
+#include <climits>
+#include <string>
 
 static const char* g_canvas_selector = "#canvas";
 
@@ -79,15 +82,14 @@ varying vec4 v_position_world;
 
 uniform mat4 u_mvp;
 uniform mat4 u_world;
-uniform bool u_fbo_flip_y;
 
-// Fog
-uniform bool u_fog_enabled;
+#ifdef USE_FOG
 uniform mat4 u_view_model;
 varying float v_eye_depth;
+#endif
 
+#ifdef USE_LIGHTING
 // D3D9 FFP Lighting
-uniform bool u_lighting_enabled;
 uniform vec4 u_material_diffuse;
 uniform vec4 u_material_ambient;
 uniform vec3 u_global_ambient;
@@ -129,27 +131,24 @@ vec3 calcPointLight(vec3 lightPos, vec4 lightDiffuse, vec3 lightAmbient,
     return (u_material_ambient.rgb * lightAmbient
           + u_material_diffuse.rgb * lightDiffuse.rgb * NdotL) * atten;
 }
+#endif // USE_LIGHTING
 
 void main() {
-    // Note: v_position_world is always computed even for XYZRHW (where a_position.w = rhw, not 1.0).
-    // Clip plane test uses this value. XYZRHW + clip plane is semantically invalid (XYZRHW coordinates
-    // are screen-space, not world-space). If this becomes an issue, clip plane
-    // test must skip for XYZRHW vertices (check D3DFVF_XYZRHW in C++ before enabling clip plane).
     v_position_world = u_world * a_position;
     gl_Position = u_mvp * a_position;
-    if (u_fbo_flip_y) gl_Position.y = -gl_Position.y;
+
+#ifdef USE_FBO_FLIP
+    gl_Position.y = -gl_Position.y;
+#endif
+
     v_texcoord = a_texcoord;
     v_texcoord1 = a_texcoord1;
 
-    if (u_lighting_enabled) {
-        // D3D9 FFP per-vertex lighting formula
+#ifdef USE_LIGHTING
+    {
         vec3 world_pos = (u_world * a_position).xyz;
         vec3 world_normal = normalize(mat3(u_world) * a_normal);
-
-        // Global ambient: Material.Ambient * GlobalAmbient
         vec3 lit_color = u_material_ambient.rgb * u_global_ambient;
-
-        // Per-light contributions (up to 3 point lights)
         if (u_light0_enabled) {
             lit_color += calcPointLight(u_light0_position, u_light0_diffuse, u_light0_ambient,
                                         u_light0_attenuation, u_light0_range, world_pos, world_normal);
@@ -162,19 +161,18 @@ void main() {
             lit_color += calcPointLight(u_light2_position, u_light2_diffuse, u_light2_ambient,
                                         u_light2_attenuation, u_light2_range, world_pos, world_normal);
         }
-
         v_color = vec4(clamp(lit_color, 0.0, 1.0), u_material_diffuse.a);
-    } else {
-        v_color = a_color;
     }
+#else
+    v_color = a_color;
+#endif
 
-    // Fog: pass eye-space Z to fragment shader for per-pixel fog (D3D9 table fog)
-    if (u_fog_enabled) {
+#ifdef USE_FOG
+    {
         vec4 view_pos = u_view_model * a_position;
         v_eye_depth = abs(view_pos.z);
-    } else {
-        v_eye_depth = 0.0;
     }
+#endif
 }
 )";
 
@@ -185,70 +183,67 @@ static const char* fragment_shader_source = R"(
     varying vec2 v_texcoord1;
     varying vec4 v_position_world;
     uniform sampler2D u_texture;
-    uniform bool u_clip_plane_enabled;
+#ifdef USE_CLIP_PLANE
     uniform vec4 u_clip_plane;
+#endif
+#ifdef USE_LIGHTMAP
     uniform sampler2D u_texture_lm;
-    uniform bool u_use_texture;
     uniform bool u_use_lightmap;
+    uniform int u_stage1_op;
+#endif
+    uniform bool u_use_texture;
     uniform int u_stage0_colorop;
     uniform int u_stage0_colorarg1;
     uniform int u_stage0_colorarg2;
     uniform int u_stage0_alphaop;
     uniform int u_stage0_alphaarg1;
     uniform int u_stage0_alphaarg2;
-    uniform int u_stage1_op;
-    uniform bool u_alpha_test_enabled;
+#ifdef USE_ALPHA_TEST
     uniform float u_alpha_ref;
+#endif
     uniform vec4 u_texture_factor;
     uniform float u_lod_bias;
 
-    // Fog (per-pixel, matches D3D9 table fog)
-    uniform bool u_fog_enabled;
+#ifdef USE_FOG
     uniform float u_fog_start;
     uniform float u_fog_end;
     uniform vec3 u_fog_color;
     varying float v_eye_depth;
+#endif
 
-    // Helper function to select texture argument source
     vec4 selectTextureArg(int arg) {
-        // D3DTA_DIFFUSE = 0, D3DTA_CURRENT = 1, D3DTA_TEXTURE = 2, D3DTA_TFACTOR = 3
-        // Note: In GLSL ES 2.0, we can't use bitwise operations, but D3DTA values are already 0-6
-        if (arg == 0) return v_color; // D3DTA_DIFFUSE
-        if (arg == 1) return v_color; // D3DTA_CURRENT (for stage 0, same as DIFFUSE)
-        if (arg == 2) { // D3DTA_TEXTURE
-            // Only sample texture if it's actually being used
+        if (arg == 0) return v_color;
+        if (arg == 1) return v_color;
+        if (arg == 2) {
             if (u_use_texture) {
                 return texture2D(u_texture, v_texcoord, u_lod_bias);
             } else {
                 return vec4(1.0);
             }
         }
-        if (arg == 3) return u_texture_factor; // D3DTA_TFACTOR
-        return vec4(1.0); // Default
+        if (arg == 3) return u_texture_factor;
+        return vec4(1.0);
     }
 
     void main() {
-        // Clip plane test (shader-based, replaces hardware clip planes for WebGL)
-        if (u_clip_plane_enabled) {
+#ifdef USE_CLIP_PLANE
+        {
             float clip_dist = dot(v_position_world.xyz, u_clip_plane.xyz) + u_clip_plane.w;
             if (clip_dist < 0.0) discard;
         }
+#endif
 
         vec4 tex_color = vec4(1.0);
-
         if (u_use_texture) {
             tex_color = texture2D(u_texture, v_texcoord, u_lod_bias);
         }
 
-        // Stage 0: Always process texture stage states (faithful D3D9 conversion)
         vec4 stage0_color;
         float stage0_alpha;
 
-        // Process COLOR operation
         vec4 colorArg1 = selectTextureArg(u_stage0_colorarg1);
         vec4 colorArg2 = selectTextureArg(u_stage0_colorarg2);
 
-        // D3DTOP: SELECTARG1=2, SELECTARG2=3, MODULATE=4, MODULATE2X=5
         if (u_stage0_colorop == 2) {
             stage0_color.rgb = colorArg1.rgb;
         } else if (u_stage0_colorop == 3) {
@@ -256,14 +251,11 @@ static const char* fragment_shader_source = R"(
         } else if (u_stage0_colorop == 4) {
             stage0_color.rgb = colorArg1.rgb * colorArg2.rgb;
         } else if (u_stage0_colorop == 5) {
-            // MODULATE2X for character rendering
             stage0_color.rgb = clamp(colorArg1.rgb * colorArg2.rgb * 2.0, 0.0, 1.0);
         } else {
-            // Default: MODULATE
             stage0_color.rgb = colorArg1.rgb * colorArg2.rgb;
         }
 
-        // Process ALPHA operation
         vec4 alphaArg1 = selectTextureArg(u_stage0_alphaarg1);
         vec4 alphaArg2 = selectTextureArg(u_stage0_alphaarg2);
 
@@ -274,116 +266,126 @@ static const char* fragment_shader_source = R"(
         } else if (u_stage0_alphaop == 4) {
             stage0_alpha = alphaArg1.a * alphaArg2.a;
         } else {
-            // Default: MODULATE
             stage0_alpha = alphaArg1.a * alphaArg2.a;
         }
 
         vec4 final_color = vec4(stage0_color.rgb, stage0_alpha);
 
-        // Apply lightmap if enabled (Stage 1)
+#ifdef USE_LIGHTMAP
         if (u_use_lightmap) {
             vec4 lightmap = texture2D(u_texture_lm, v_texcoord1, u_lod_bias);
-
-            // D3DTOP values:
-            // 4 = MODULATE (x1)
-            // 5 = MODULATE2X (x2)
-            // 6 = MODULATE4X (x4)
-            // 8 = ADDSIGNED  (result = arg1 + arg2 - 0.5, signed additive blend)
-            // 11 = ADDSMOOTH (result = arg1 + arg2 - arg1*arg2, reflection-like blend)
-
-            if (u_stage1_op == 11) { // ADDSMOOTH
-                 // AddSmooth: dest + src - dest*src = dest + src*(1-dest)
+            if (u_stage1_op == 11) {
                  final_color.rgb = final_color.rgb + lightmap.rgb - (final_color.rgb * lightmap.rgb);
-            } else if (u_stage1_op == 8) { // ADDSIGNED
-                 // AddSigned: dest + src - 0.5 (biased additive blend)
+            } else if (u_stage1_op == 8) {
                  final_color.rgb = clamp(final_color.rgb + lightmap.rgb - 0.5, 0.0, 1.0);
-            } else if (u_stage1_op == 6) { // MODULATE4X
-                 // Match original shader: saturate(SceneColor * Lightmap * 4)
-                 // This prevents white-out in bright areas while keeping dark areas dark
+            } else if (u_stage1_op == 6) {
                  final_color.rgb = clamp(final_color.rgb * lightmap.rgb * 4.0, 0.0, 1.0);
-            } else if (u_stage1_op == 5) { // MODULATE2X
+            } else if (u_stage1_op == 5) {
                  final_color.rgb = clamp(final_color.rgb * lightmap.rgb * 2.0, 0.0, 1.0);
-            } else { // Default/MODULATE (4)
+            } else {
                  final_color.rgb *= lightmap.rgb;
             }
         }
-        
-        if (u_alpha_test_enabled) {
-            if (final_color.a < (u_alpha_ref / 255.0)) {
-                discard;
-            }
-        }
+#endif // USE_LIGHTMAP
 
-        // Apply fog (per-pixel linear fog, matches D3D9 table fog)
-        if (u_fog_enabled) {
+#ifdef USE_ALPHA_TEST
+        if (final_color.a < (u_alpha_ref / 255.0)) {
+            discard;
+        }
+#endif
+
+#ifdef USE_FOG
+        {
             float fog_factor = clamp((u_fog_end - v_eye_depth) / (u_fog_end - u_fog_start), 0.0, 1.0);
             final_color.rgb = mix(u_fog_color, final_color.rgb, fog_factor);
         }
+#endif
 
         gl_FragColor = final_color;
     }
 )";
 
-// Shader program
-static GLuint g_shader_program = 0;
-static GLint g_position_location = -1;
-static GLint g_color_location = -1;
-static GLint g_texcoord_location = -1;
-static GLint g_texcoord1_location = -1;
-static GLint g_texture_uniform = -1;
-static GLint g_texture_lm_uniform = -1;
-static GLint g_use_texture_uniform = -1;
-static GLint g_use_lightmap_uniform = -1;
-static GLint g_mvp_uniform = -1;
-static GLint g_tex_matrix_uniform = -1;
-static GLint g_use_tex_matrix_uniform = -1;
-static GLint g_clip_plane_uniform = -1;
-static GLint g_clip_plane_enabled_uniform = -1;
-static GLint g_fbo_flip_y_uniform = -1;
-static GLint g_stage0_colorop_uniform = -1;
-static GLint g_stage0_colorarg1_uniform = -1;
-static GLint g_stage0_colorarg2_uniform = -1;
-static GLint g_stage0_alphaop_uniform = -1;
-static GLint g_stage0_alphaarg1_uniform = -1;
-static GLint g_stage0_alphaarg2_uniform = -1;
-static GLint g_stage1_op_uniform = -1;
-static GLint g_alpha_test_enabled_uniform = -1;
-static GLint g_alpha_ref_uniform = -1;
-static GLint g_texture_factor_uniform = -1;
-static GLint g_lod_bias_uniform = -1;
+// Fixed attrib locations (bound before glLinkProgram so all variants share the same slots)
+static const GLint ATTRIB_POSITION  = 0;
+static const GLint ATTRIB_NORMAL    = 1;
+static const GLint ATTRIB_COLOR     = 2;
+static const GLint ATTRIB_TEXCOORD  = 3;
+static const GLint ATTRIB_TEXCOORD1 = 4;
 
-// Fog uniforms
-static GLint g_fog_enabled_uniform = -1;
-static GLint g_fog_start_uniform = -1;
-static GLint g_fog_end_uniform = -1;
-static GLint g_fog_color_uniform = -1;
-static GLint g_view_model_uniform = -1;
+// Per-variant uniform location cache
+struct VariantUniforms {
+    GLint mvp                  = -1;
+    GLint world                = -1;
+    GLint view_model           = -1;
+    GLint texture_unit         = -1;
+    GLint texture_lm_unit      = -1;
+    GLint use_texture          = -1;
+    GLint use_lightmap         = -1;
+    GLint clip_plane           = -1;
+    GLint stage0_colorop       = -1;
+    GLint stage0_colorarg1     = -1;
+    GLint stage0_colorarg2     = -1;
+    GLint stage0_alphaop       = -1;
+    GLint stage0_alphaarg1     = -1;
+    GLint stage0_alphaarg2     = -1;
+    GLint stage1_op            = -1;
+    GLint alpha_ref            = -1;
+    GLint texture_factor       = -1;
+    GLint lod_bias             = -1;
+    GLint fog_start            = -1;
+    GLint fog_end              = -1;
+    GLint fog_color            = -1;
+    GLint material_diffuse     = -1;
+    GLint material_ambient     = -1;
+    GLint global_ambient       = -1;
+    GLint light0_enabled       = -1;
+    GLint light0_position      = -1;
+    GLint light0_diffuse       = -1;
+    GLint light0_ambient       = -1;
+    GLint light0_attenuation   = -1;
+    GLint light0_range         = -1;
+    GLint light1_enabled       = -1;
+    GLint light1_position      = -1;
+    GLint light1_diffuse       = -1;
+    GLint light1_ambient       = -1;
+    GLint light1_attenuation   = -1;
+    GLint light1_range         = -1;
+    GLint light2_enabled       = -1;
+    GLint light2_position      = -1;
+    GLint light2_diffuse       = -1;
+    GLint light2_ambient       = -1;
+    GLint light2_attenuation   = -1;
+    GLint light2_range         = -1;
+    GLint tex_matrix           = -1;
+    GLint use_tex_matrix       = -1;
+};
 
-// FFP Lighting uniforms
-static GLint g_normal_location = -1;
-static GLint g_world_uniform = -1;
-static GLint g_lighting_enabled_uniform = -1;
-static GLint g_material_diffuse_uniform = -1;
-static GLint g_material_ambient_uniform = -1;
-static GLint g_global_ambient_uniform = -1;
-static GLint g_light0_enabled_uniform = -1;
-static GLint g_light0_position_uniform = -1;
-static GLint g_light0_diffuse_uniform = -1;
-static GLint g_light0_ambient_uniform = -1;
-static GLint g_light0_attenuation_uniform = -1;
-static GLint g_light0_range_uniform = -1;
-static GLint g_light1_enabled_uniform = -1;
-static GLint g_light1_position_uniform = -1;
-static GLint g_light1_diffuse_uniform = -1;
-static GLint g_light1_ambient_uniform = -1;
-static GLint g_light1_attenuation_uniform = -1;
-static GLint g_light1_range_uniform = -1;
-static GLint g_light2_enabled_uniform = -1;
-static GLint g_light2_position_uniform = -1;
-static GLint g_light2_diffuse_uniform = -1;
-static GLint g_light2_ambient_uniform = -1;
-static GLint g_light2_attenuation_uniform = -1;
-static GLint g_light2_range_uniform = -1;
+// ShaderKey: 6 boolean flags packed into uint32_t
+struct ShaderKey {
+    bool use_fog         : 1;
+    bool use_lighting    : 1;
+    bool use_clip_plane  : 1;
+    bool use_alpha_test  : 1;
+    bool use_lightmap    : 1;
+    bool use_fbo_flip    : 1;
+
+    uint32_t as_uint() const {
+        uint32_t v = 0;
+        v |= (use_fog       ? 1u : 0u) << 0;
+        v |= (use_lighting  ? 1u : 0u) << 1;
+        v |= (use_clip_plane? 1u : 0u) << 2;
+        v |= (use_alpha_test? 1u : 0u) << 3;
+        v |= (use_lightmap  ? 1u : 0u) << 4;
+        v |= (use_fbo_flip  ? 1u : 0u) << 5;
+        return v;
+    }
+};
+
+static std::unordered_map<uint32_t, GLuint>          g_variant_programs;
+static std::unordered_map<uint32_t, VariantUniforms> g_variant_uniforms;
+static uint32_t   g_active_variant_key = 0xFFFFFFFF;
+static GLuint     g_active_program     = 0;
+static bool       g_shaders_initialized = false;
 
 // Current FVF
 static DWORD g_current_fvf = 0;
@@ -426,7 +428,6 @@ static size_t g_up_ibo_size = 0;  // Track IBO size for persistent buffer optimi
 // characters drew via DrawIndexedPrimitiveUP, unbinding the texture without
 // updating g_last_bound_texture_id.
 static GLuint& g_cached_texture = g_last_bound_texture_id;
-static GLuint g_cached_program = 0xFFFFFFFF;  // Last used shader program
 static DWORD g_cached_fvf = 0xFFFFFFFF;       // Last FVF
 static bool g_cached_vertex_attribs[4] = {false};  // pos, color, tex0, tex1
 
@@ -537,28 +538,166 @@ void CheckGLError(const char* label) {
 static D3DMATRIX g_transform_view;
 static D3DMATRIX g_transform_projection;
 
-// Helper: Compile shader
-static GLuint compile_shader(GLenum type, const char* source) {
+// Helper: Compile shader with optional #define preamble
+static GLuint compile_shader(GLenum type, const char* defines, const char* source) {
     GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, nullptr);
+    const char* sources[2] = { defines, source };
+    glShaderSource(shader, 2, sources, nullptr);
     glCompileShader(shader);
-    
+
     GLint success;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
     if (!success) {
-        char info_log[512];
-        glGetShaderInfoLog(shader, 512, nullptr, info_log);
-        printf("Shader compilation failed: %s\n", info_log);
+        char info_log[1024];
+        glGetShaderInfoLog(shader, 1024, nullptr, info_log);
+        printf("Shader compilation failed (defines='%s'): %s\n", defines, info_log);
         glDeleteShader(shader);
         return 0;
     }
     return shader;
 }
 
-// Helper: Initialize shaders
+// Build #define preamble string from ShaderKey
+static std::string BuildDefines(const ShaderKey& key) {
+    std::string s;
+    if (key.use_fog)        s += "#define USE_FOG 1\n";
+    if (key.use_lighting)   s += "#define USE_LIGHTING 1\n";
+    if (key.use_clip_plane) s += "#define USE_CLIP_PLANE 1\n";
+    if (key.use_alpha_test) s += "#define USE_ALPHA_TEST 1\n";
+    if (key.use_lightmap)   s += "#define USE_LIGHTMAP 1\n";
+    if (key.use_fbo_flip)   s += "#define USE_FBO_FLIP 1\n";
+    return s;
+}
+
+// Query all uniform locations for a compiled program
+static VariantUniforms GetUniformLocations(GLuint prog) {
+    VariantUniforms U;
+    U.mvp              = glGetUniformLocation(prog, "u_mvp");
+    U.world            = glGetUniformLocation(prog, "u_world");
+    U.view_model       = glGetUniformLocation(prog, "u_view_model");
+    U.texture_unit     = glGetUniformLocation(prog, "u_texture");
+    U.texture_lm_unit  = glGetUniformLocation(prog, "u_texture_lm");
+    U.use_texture      = glGetUniformLocation(prog, "u_use_texture");
+    U.use_lightmap     = glGetUniformLocation(prog, "u_use_lightmap");
+    U.clip_plane       = glGetUniformLocation(prog, "u_clip_plane");
+    U.stage0_colorop   = glGetUniformLocation(prog, "u_stage0_colorop");
+    U.stage0_colorarg1 = glGetUniformLocation(prog, "u_stage0_colorarg1");
+    U.stage0_colorarg2 = glGetUniformLocation(prog, "u_stage0_colorarg2");
+    U.stage0_alphaop   = glGetUniformLocation(prog, "u_stage0_alphaop");
+    U.stage0_alphaarg1 = glGetUniformLocation(prog, "u_stage0_alphaarg1");
+    U.stage0_alphaarg2 = glGetUniformLocation(prog, "u_stage0_alphaarg2");
+    U.stage1_op        = glGetUniformLocation(prog, "u_stage1_op");
+    U.alpha_ref        = glGetUniformLocation(prog, "u_alpha_ref");
+    U.texture_factor   = glGetUniformLocation(prog, "u_texture_factor");
+    U.lod_bias         = glGetUniformLocation(prog, "u_lod_bias");
+    U.fog_start        = glGetUniformLocation(prog, "u_fog_start");
+    U.fog_end          = glGetUniformLocation(prog, "u_fog_end");
+    U.fog_color        = glGetUniformLocation(prog, "u_fog_color");
+    U.material_diffuse = glGetUniformLocation(prog, "u_material_diffuse");
+    U.material_ambient = glGetUniformLocation(prog, "u_material_ambient");
+    U.global_ambient   = glGetUniformLocation(prog, "u_global_ambient");
+    U.light0_enabled   = glGetUniformLocation(prog, "u_light0_enabled");
+    U.light0_position  = glGetUniformLocation(prog, "u_light0_position");
+    U.light0_diffuse   = glGetUniformLocation(prog, "u_light0_diffuse");
+    U.light0_ambient   = glGetUniformLocation(prog, "u_light0_ambient");
+    U.light0_attenuation = glGetUniformLocation(prog, "u_light0_attenuation");
+    U.light0_range     = glGetUniformLocation(prog, "u_light0_range");
+    U.light1_enabled   = glGetUniformLocation(prog, "u_light1_enabled");
+    U.light1_position  = glGetUniformLocation(prog, "u_light1_position");
+    U.light1_diffuse   = glGetUniformLocation(prog, "u_light1_diffuse");
+    U.light1_ambient   = glGetUniformLocation(prog, "u_light1_ambient");
+    U.light1_attenuation = glGetUniformLocation(prog, "u_light1_attenuation");
+    U.light1_range     = glGetUniformLocation(prog, "u_light1_range");
+    U.light2_enabled   = glGetUniformLocation(prog, "u_light2_enabled");
+    U.light2_position  = glGetUniformLocation(prog, "u_light2_position");
+    U.light2_diffuse   = glGetUniformLocation(prog, "u_light2_diffuse");
+    U.light2_ambient   = glGetUniformLocation(prog, "u_light2_ambient");
+    U.light2_attenuation = glGetUniformLocation(prog, "u_light2_attenuation");
+    U.light2_range     = glGetUniformLocation(prog, "u_light2_range");
+    U.tex_matrix       = glGetUniformLocation(prog, "u_tex_matrix");
+    U.use_tex_matrix   = glGetUniformLocation(prog, "u_use_tex_matrix");
+    return U;
+}
+
+// Compile+link a variant program for the given defines string
+static GLuint link_program(const char* defines) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER,   defines, vertex_shader_source);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, defines, fragment_shader_source);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        return 0;
+    }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+
+    // Bind attrib locations BEFORE linking so all variants share the same slots
+    glBindAttribLocation(prog, ATTRIB_POSITION,  "a_position");
+    glBindAttribLocation(prog, ATTRIB_NORMAL,    "a_normal");
+    glBindAttribLocation(prog, ATTRIB_COLOR,     "a_color");
+    glBindAttribLocation(prog, ATTRIB_TEXCOORD,  "a_texcoord");
+    glBindAttribLocation(prog, ATTRIB_TEXCOORD1, "a_texcoord1");
+
+    glLinkProgram(prog);
+
+    GLint success;
+    glGetProgramiv(prog, GL_LINK_STATUS, &success);
+    if (!success) {
+        char info_log[512];
+        glGetProgramInfoLog(prog, 512, nullptr, info_log);
+        printf("Shader linking failed (defines='%s'): %s\n", defines, info_log);
+        glDeleteProgram(prog);
+        prog = 0;
+    }
+
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    return prog;
+}
+
+// Lazy compile: returns VariantUniforms* for the given key, compiling on demand
+static const VariantUniforms* GetOrCompileVariant(const ShaderKey& key) {
+    uint32_t k = key.as_uint();
+    auto it = g_variant_programs.find(k);
+    if (it != g_variant_programs.end()) {
+        return &g_variant_uniforms[k];
+    }
+    std::string defines = BuildDefines(key);
+    GLuint prog = link_program(defines.c_str());
+    if (!prog) return nullptr;
+    g_variant_programs[k] = prog;
+    g_variant_uniforms[k] = GetUniformLocations(prog);
+
+    glUseProgram(prog);
+    GLint tex_loc = glGetUniformLocation(prog, "u_texture");
+    GLint lm_loc  = glGetUniformLocation(prog, "u_texture_lm");
+    if (tex_loc != -1) glUniform1i(tex_loc, 0);
+    if (lm_loc  != -1) glUniform1i(lm_loc,  1);
+
+    return &g_variant_uniforms[k];
+}
+
+// Switch to variant program
+static const VariantUniforms* ActivateVariant(const ShaderKey& key) {
+    uint32_t k = key.as_uint();
+    const VariantUniforms* U = GetOrCompileVariant(key);
+    if (!U) return nullptr;
+    GLuint prog = g_variant_programs[k];
+    if (g_active_program != prog) {
+        glUseProgram(prog);
+        g_active_program     = prog;
+        g_active_variant_key = k;
+    }
+    return U;
+}
+
+// Helper: Initialize shaders (lazy - only sets up state, no compilation)
 static void init_shaders() {
-    if (g_shader_program != 0) return;
-    
+    if (g_shaders_initialized) return;
+    g_shaders_initialized = true;
+
     // Initialize default sampler states
     for (int i = 0; i < 8; ++i) {
         g_sampler_states[i][D3DSAMP_ADDRESSU] = D3DTADDRESS_WRAP;
@@ -566,84 +705,9 @@ static void init_shaders() {
         g_sampler_states[i][D3DSAMP_ADDRESSW] = D3DTADDRESS_WRAP;
         g_sampler_states[i][D3DSAMP_MINFILTER] = D3DTEXF_LINEAR;
         g_sampler_states[i][D3DSAMP_MAGFILTER] = D3DTEXF_LINEAR;
-        g_sampler_states[i][D3DSAMP_MIPFILTER] = D3DTEXF_NONE;  // D3D9 default; engine sets LINEAR for gameplay
+        g_sampler_states[i][D3DSAMP_MIPFILTER] = D3DTEXF_NONE;
     }
-
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex_shader_source);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment_shader_source);
-    
-    g_shader_program = glCreateProgram();
-    glAttachShader(g_shader_program, vs);
-    glAttachShader(g_shader_program, fs);
-    glLinkProgram(g_shader_program);
-    
-    GLint success;
-    glGetProgramiv(g_shader_program, GL_LINK_STATUS, &success);
-    if (!success) {
-        char info_log[512];
-        glGetProgramInfoLog(g_shader_program, 512, nullptr, info_log);
-        printf("Shader linking failed: %s\n", info_log);
-    }
-    
-    g_position_location = glGetAttribLocation(g_shader_program, "a_position");
-    g_normal_location = glGetAttribLocation(g_shader_program, "a_normal");
-    g_color_location = glGetAttribLocation(g_shader_program, "a_color");
-    g_texcoord_location = glGetAttribLocation(g_shader_program, "a_texcoord");
-    g_texcoord1_location = glGetAttribLocation(g_shader_program, "a_texcoord1");
-    g_texture_uniform = glGetUniformLocation(g_shader_program, "u_texture");
-    g_texture_lm_uniform = glGetUniformLocation(g_shader_program, "u_texture_lm");
-    g_use_texture_uniform = glGetUniformLocation(g_shader_program, "u_use_texture");
-    g_use_lightmap_uniform = glGetUniformLocation(g_shader_program, "u_use_lightmap");
-    g_mvp_uniform = glGetUniformLocation(g_shader_program, "u_mvp");
-    g_world_uniform = glGetUniformLocation(g_shader_program, "u_world");
-    g_tex_matrix_uniform = glGetUniformLocation(g_shader_program, "u_tex_matrix");
-    g_use_tex_matrix_uniform = glGetUniformLocation(g_shader_program, "u_use_tex_matrix");
-    g_clip_plane_uniform = glGetUniformLocation(g_shader_program, "u_clip_plane");
-    g_clip_plane_enabled_uniform = glGetUniformLocation(g_shader_program, "u_clip_plane_enabled");
-    g_fbo_flip_y_uniform = glGetUniformLocation(g_shader_program, "u_fbo_flip_y");
-    g_stage0_colorop_uniform = glGetUniformLocation(g_shader_program, "u_stage0_colorop");
-    g_stage0_colorarg1_uniform = glGetUniformLocation(g_shader_program, "u_stage0_colorarg1");
-    g_stage0_colorarg2_uniform = glGetUniformLocation(g_shader_program, "u_stage0_colorarg2");
-    g_stage0_alphaop_uniform = glGetUniformLocation(g_shader_program, "u_stage0_alphaop");
-    g_stage0_alphaarg1_uniform = glGetUniformLocation(g_shader_program, "u_stage0_alphaarg1");
-    g_stage0_alphaarg2_uniform = glGetUniformLocation(g_shader_program, "u_stage0_alphaarg2");
-    g_stage1_op_uniform = glGetUniformLocation(g_shader_program, "u_stage1_op");
-    g_alpha_test_enabled_uniform = glGetUniformLocation(g_shader_program, "u_alpha_test_enabled");
-    g_alpha_ref_uniform = glGetUniformLocation(g_shader_program, "u_alpha_ref");
-    g_texture_factor_uniform = glGetUniformLocation(g_shader_program, "u_texture_factor");
-    g_lod_bias_uniform = glGetUniformLocation(g_shader_program, "u_lod_bias");
-    // Fog uniforms
-    g_fog_enabled_uniform = glGetUniformLocation(g_shader_program, "u_fog_enabled");
-    g_fog_start_uniform = glGetUniformLocation(g_shader_program, "u_fog_start");
-    g_fog_end_uniform = glGetUniformLocation(g_shader_program, "u_fog_end");
-    g_fog_color_uniform = glGetUniformLocation(g_shader_program, "u_fog_color");
-    g_view_model_uniform = glGetUniformLocation(g_shader_program, "u_view_model");
-    // FFP Lighting uniforms
-    g_lighting_enabled_uniform = glGetUniformLocation(g_shader_program, "u_lighting_enabled");
-    g_material_diffuse_uniform = glGetUniformLocation(g_shader_program, "u_material_diffuse");
-    g_material_ambient_uniform = glGetUniformLocation(g_shader_program, "u_material_ambient");
-    g_global_ambient_uniform = glGetUniformLocation(g_shader_program, "u_global_ambient");
-    g_light0_enabled_uniform = glGetUniformLocation(g_shader_program, "u_light0_enabled");
-    g_light0_position_uniform = glGetUniformLocation(g_shader_program, "u_light0_position");
-    g_light0_diffuse_uniform = glGetUniformLocation(g_shader_program, "u_light0_diffuse");
-    g_light0_ambient_uniform = glGetUniformLocation(g_shader_program, "u_light0_ambient");
-    g_light0_attenuation_uniform = glGetUniformLocation(g_shader_program, "u_light0_attenuation");
-    g_light0_range_uniform = glGetUniformLocation(g_shader_program, "u_light0_range");
-    g_light1_enabled_uniform = glGetUniformLocation(g_shader_program, "u_light1_enabled");
-    g_light1_position_uniform = glGetUniformLocation(g_shader_program, "u_light1_position");
-    g_light1_diffuse_uniform = glGetUniformLocation(g_shader_program, "u_light1_diffuse");
-    g_light1_ambient_uniform = glGetUniformLocation(g_shader_program, "u_light1_ambient");
-    g_light1_attenuation_uniform = glGetUniformLocation(g_shader_program, "u_light1_attenuation");
-    g_light1_range_uniform = glGetUniformLocation(g_shader_program, "u_light1_range");
-    g_light2_enabled_uniform = glGetUniformLocation(g_shader_program, "u_light2_enabled");
-    g_light2_position_uniform = glGetUniformLocation(g_shader_program, "u_light2_position");
-    g_light2_diffuse_uniform = glGetUniformLocation(g_shader_program, "u_light2_diffuse");
-    g_light2_ambient_uniform = glGetUniformLocation(g_shader_program, "u_light2_ambient");
-    g_light2_attenuation_uniform = glGetUniformLocation(g_shader_program, "u_light2_attenuation");
-    g_light2_range_uniform = glGetUniformLocation(g_shader_program, "u_light2_range");
-    
-    glDeleteShader(vs);
-    glDeleteShader(fs);
+    // Programs compile lazily on first use via GetOrCompileVariant()
 }
 
 // Helper: Determinant of upper-left 3x3 sub-matrix (for orientation/winding detection)
@@ -687,54 +751,51 @@ static void gl_set_matrix_uniform(GLint location, const D3DMATRIX* matrix) {
 }
 
 // Helper: Set FFP lighting uniforms (material, ambient, lights 0-2)
-static void SetFFPLightingUniforms(const D3DMATRIX* world, const DWORD* render_states) {
-    gl_set_matrix_uniform(g_world_uniform, world);
+static void SetFFPLightingUniforms(const VariantUniforms& U, const D3DMATRIX* world, const DWORD* render_states) {
+    gl_set_matrix_uniform(U.world, world);
 
-    glUniform4f(g_material_diffuse_uniform,
+    glUniform4f(U.material_diffuse,
         g_material.Diffuse.r, g_material.Diffuse.g, g_material.Diffuse.b, g_material.Diffuse.a);
-    glUniform4f(g_material_ambient_uniform,
+    glUniform4f(U.material_ambient,
         g_material.Ambient.r, g_material.Ambient.g, g_material.Ambient.b, g_material.Ambient.a);
 
     DWORD amb = render_states[D3DRS_AMBIENT];
-    glUniform3f(g_global_ambient_uniform,
+    glUniform3f(U.global_ambient,
         ((amb >> 16) & 0xFF) / 255.0f,
         ((amb >> 8) & 0xFF) / 255.0f,
         (amb & 0xFF) / 255.0f);
 
-    // Light 0
     if (g_light_enabled[0]) {
-        glUniform1i(g_light0_enabled_uniform, 1);
-        glUniform3f(g_light0_position_uniform, g_lights[0].Position.x, g_lights[0].Position.y, g_lights[0].Position.z);
-        glUniform4f(g_light0_diffuse_uniform, g_lights[0].Diffuse.r, g_lights[0].Diffuse.g, g_lights[0].Diffuse.b, g_lights[0].Diffuse.a);
-        glUniform3f(g_light0_ambient_uniform, g_lights[0].Ambient.r, g_lights[0].Ambient.g, g_lights[0].Ambient.b);
-        glUniform3f(g_light0_attenuation_uniform, g_lights[0].Attenuation0, g_lights[0].Attenuation1, g_lights[0].Attenuation2);
-        glUniform1f(g_light0_range_uniform, g_lights[0].Range);
+        glUniform1i(U.light0_enabled, 1);
+        glUniform3f(U.light0_position, g_lights[0].Position.x, g_lights[0].Position.y, g_lights[0].Position.z);
+        glUniform4f(U.light0_diffuse, g_lights[0].Diffuse.r, g_lights[0].Diffuse.g, g_lights[0].Diffuse.b, g_lights[0].Diffuse.a);
+        glUniform3f(U.light0_ambient, g_lights[0].Ambient.r, g_lights[0].Ambient.g, g_lights[0].Ambient.b);
+        glUniform3f(U.light0_attenuation, g_lights[0].Attenuation0, g_lights[0].Attenuation1, g_lights[0].Attenuation2);
+        glUniform1f(U.light0_range, g_lights[0].Range);
     } else {
-        glUniform1i(g_light0_enabled_uniform, 0);
+        glUniform1i(U.light0_enabled, 0);
     }
 
-    // Light 1
     if (g_light_enabled[1]) {
-        glUniform1i(g_light1_enabled_uniform, 1);
-        glUniform3f(g_light1_position_uniform, g_lights[1].Position.x, g_lights[1].Position.y, g_lights[1].Position.z);
-        glUniform4f(g_light1_diffuse_uniform, g_lights[1].Diffuse.r, g_lights[1].Diffuse.g, g_lights[1].Diffuse.b, g_lights[1].Diffuse.a);
-        glUniform3f(g_light1_ambient_uniform, g_lights[1].Ambient.r, g_lights[1].Ambient.g, g_lights[1].Ambient.b);
-        glUniform3f(g_light1_attenuation_uniform, g_lights[1].Attenuation0, g_lights[1].Attenuation1, g_lights[1].Attenuation2);
-        glUniform1f(g_light1_range_uniform, g_lights[1].Range);
+        glUniform1i(U.light1_enabled, 1);
+        glUniform3f(U.light1_position, g_lights[1].Position.x, g_lights[1].Position.y, g_lights[1].Position.z);
+        glUniform4f(U.light1_diffuse, g_lights[1].Diffuse.r, g_lights[1].Diffuse.g, g_lights[1].Diffuse.b, g_lights[1].Diffuse.a);
+        glUniform3f(U.light1_ambient, g_lights[1].Ambient.r, g_lights[1].Ambient.g, g_lights[1].Ambient.b);
+        glUniform3f(U.light1_attenuation, g_lights[1].Attenuation0, g_lights[1].Attenuation1, g_lights[1].Attenuation2);
+        glUniform1f(U.light1_range, g_lights[1].Range);
     } else {
-        glUniform1i(g_light1_enabled_uniform, 0);
+        glUniform1i(U.light1_enabled, 0);
     }
 
-    // Light 2
     if (g_light_enabled[2]) {
-        glUniform1i(g_light2_enabled_uniform, 1);
-        glUniform3f(g_light2_position_uniform, g_lights[2].Position.x, g_lights[2].Position.y, g_lights[2].Position.z);
-        glUniform4f(g_light2_diffuse_uniform, g_lights[2].Diffuse.r, g_lights[2].Diffuse.g, g_lights[2].Diffuse.b, g_lights[2].Diffuse.a);
-        glUniform3f(g_light2_ambient_uniform, g_lights[2].Ambient.r, g_lights[2].Ambient.g, g_lights[2].Ambient.b);
-        glUniform3f(g_light2_attenuation_uniform, g_lights[2].Attenuation0, g_lights[2].Attenuation1, g_lights[2].Attenuation2);
-        glUniform1f(g_light2_range_uniform, g_lights[2].Range);
+        glUniform1i(U.light2_enabled, 1);
+        glUniform3f(U.light2_position, g_lights[2].Position.x, g_lights[2].Position.y, g_lights[2].Position.z);
+        glUniform4f(U.light2_diffuse, g_lights[2].Diffuse.r, g_lights[2].Diffuse.g, g_lights[2].Diffuse.b, g_lights[2].Diffuse.a);
+        glUniform3f(U.light2_ambient, g_lights[2].Ambient.r, g_lights[2].Ambient.g, g_lights[2].Ambient.b);
+        glUniform3f(U.light2_attenuation, g_lights[2].Attenuation0, g_lights[2].Attenuation1, g_lights[2].Attenuation2);
+        glUniform1f(U.light2_range, g_lights[2].Range);
     } else {
-        glUniform1i(g_light2_enabled_uniform, 0);
+        glUniform1i(U.light2_enabled, 0);
     }
 }
 
@@ -1214,7 +1275,7 @@ private:
 
 public:
     D3D9Device() : m_current_index_buffer(0), m_current_ib_format(D3DFMT_INDEX16), m_current_vertex_buffer(0), m_current_stride(0), m_texture_factor(0xFFFFFFFF) {
-        init_shaders();
+        if (!g_shaders_initialized) init_shaders();
         
         g_viewport.X = 0;
         g_viewport.Y = 0;
@@ -1312,10 +1373,14 @@ public:
             g_up_ibo = 0;
             g_up_ibo_size = 0;
         }
-        if (g_shader_program) {
-            glDeleteProgram(g_shader_program);
-            g_shader_program = 0;
+        for (auto& kv : g_variant_programs) {
+            glDeleteProgram(kv.second);
         }
+        g_variant_programs.clear();
+        g_variant_uniforms.clear();
+        g_active_program = 0;
+        g_active_variant_key = 0xFFFFFFFF;
+        g_shaders_initialized = false;
     }
 
     virtual ULONG AddRef() override {
@@ -1419,18 +1484,30 @@ public:
     
     // Drawing methods
     virtual HRESULT DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount) override {
-        // Non-indexed primitive drawing using hardware VB (used by cloth rendering)
         if (m_current_vertex_buffer == 0) return -1;
-        if (g_shader_program == 0) init_shaders();
-        glUseProgram(g_shader_program);
+        if (!g_shaders_initialized) init_shaders();
 
-        // FBO Y-flip and clip plane uniforms
-        glUniform1i(g_fbo_flip_y_uniform, m_fbo_rendering ? 1 : 0);
-        glUniform1i(g_clip_plane_enabled_uniform, m_clip_plane_enabled ? 1 : 0);
-        if (m_clip_plane_enabled) glUniform4fv(g_clip_plane_uniform, 1, m_clip_planes[0]);
+        bool has_xyz    = (g_current_fvf & D3DFVF_XYZ) != 0;
+        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
+        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
+        bool has_diffuse= (g_current_fvf & D3DFVF_DIFFUSE) != 0;
+        int  tex_count  = (g_current_fvf >> 8) & 0xF;
+
+        ShaderKey key{};
+        key.use_fog        = m_fog_enabled && !has_xyzrhw;
+        key.use_lighting   = has_normal && !has_xyzrhw && (bool)m_render_states[D3DRS_LIGHTING];
+        key.use_clip_plane = m_clip_plane_enabled;
+        key.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw;
+        key.use_lightmap   = false;
+        key.use_fbo_flip   = m_fbo_rendering;
+        const VariantUniforms* U = ActivateVariant(key);
+        if (!U) return -1;
+
+        if (m_clip_plane_enabled && U->clip_plane != -1)
+            glUniform4fv(U->clip_plane, 1, m_clip_planes[0]);
 
         D3DMATRIX view_model, mvp;
-        if (g_current_fvf & D3DFVF_XYZRHW) {
+        if (has_xyzrhw) {
             float vw = (g_viewport.Width > 0) ? (float)g_viewport.Width : (float)g_logical_width;
             float vh = (g_viewport.Height > 0) ? (float)g_viewport.Height : (float)g_logical_height;
             memset(&mvp, 0, sizeof(D3DMATRIX));
@@ -1445,143 +1522,99 @@ public:
             matrix_multiply(&mvp, &view_model, &m_projection);
         }
 
-        // D3D9 auto-detects mirrored transforms (negative determinant) and flips culling.
-        // WebGL doesn't, so we detect it per draw call. Y-flip also reverses winding.
-        // XOR: exactly one flip → CCW, both or neither → CW.
-        if (!(g_current_fvf & D3DFVF_XYZRHW)) {
+        if (!has_xyzrhw) {
             bool mirror = (det3x3(view_model) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
             glFrontFace(GL_CW);
         }
 
-        gl_set_matrix_uniform(g_mvp_uniform, &mvp);
+        gl_set_matrix_uniform(U->mvp, &mvp);
 
-        // Set texture factor
-        if (g_texture_factor_uniform != -1) {
+        if (U->texture_factor != -1) {
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
             float a = ((m_texture_factor >> 24) & 0xFF) / 255.0f;
-            glUniform4f(g_texture_factor_uniform, r, g, b, a);
+            glUniform4f(U->texture_factor, r, g, b, a);
         }
 
-        // Set mipmap LOD bias (D3D9 stores float as DWORD via type-punning).
-        // WebGL/OpenGL's LOD calculation uses a "max" rule that tends to select
-        // lower-res mip levels compared to D3D9 on the same hardware. An additional
-        // -0.75 offset compensates for this difference.
-        if (g_lod_bias_uniform != -1) {
+        if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
             float lod_bias;
             memcpy(&lod_bias, &bias_bits, sizeof(float));
             lod_bias -= 0.75f;
-            glUniform1f(g_lod_bias_uniform, lod_bias);
+            glUniform1f(U->lod_bias, lod_bias);
         }
 
-        // Fog uniforms
-        {
-            bool apply_fog = m_fog_enabled && !(g_current_fvf & D3DFVF_XYZRHW);
-            glUniform1i(g_fog_enabled_uniform, apply_fog ? 1 : 0);
-            if (apply_fog) {
-                float r = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-                float g_c = ((m_fog_color >> 8) & 0xFF) / 255.0f;
-                float b = (m_fog_color & 0xFF) / 255.0f;
-                glUniform3f(g_fog_color_uniform, r, g_c, b);
-                glUniform1f(g_fog_start_uniform, m_fog_start);
-                glUniform1f(g_fog_end_uniform, m_fog_end);
-                gl_set_matrix_uniform(g_view_model_uniform, &view_model);
-            }
+        if (key.use_fog) {
+            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+            float b   = ( m_fog_color        & 0xFF) / 255.0f;
+            glUniform3f(U->fog_color, r, g_c, b);
+            glUniform1f(U->fog_start, m_fog_start);
+            glUniform1f(U->fog_end,   m_fog_end);
+            gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
-        // Set Stage 0 texture stage states
-        if (g_stage0_colorop_uniform != -1)
-            glUniform1i(g_stage0_colorop_uniform, g_texture_stage_states[0][D3DTSS_COLOROP]);
-        if (g_stage0_colorarg1_uniform != -1)
-            glUniform1i(g_stage0_colorarg1_uniform, g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        if (g_stage0_colorarg2_uniform != -1)
-            glUniform1i(g_stage0_colorarg2_uniform, g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        if (g_stage0_alphaop_uniform != -1)
-            glUniform1i(g_stage0_alphaop_uniform, g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        if (g_stage0_alphaarg1_uniform != -1)
-            glUniform1i(g_stage0_alphaarg1_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        if (g_stage0_alphaarg2_uniform != -1)
-            glUniform1i(g_stage0_alphaarg2_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
+        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
         glBindBuffer(GL_ARRAY_BUFFER, m_current_vertex_buffer);
 
-        // FVF Parsing
-        bool has_xyz = (g_current_fvf & D3DFVF_XYZ) != 0;
-        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
-        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
-        bool has_diffuse = (g_current_fvf & D3DFVF_DIFFUSE) != 0;
-        int tex_count = (g_current_fvf >> 8) & 0xF;
-
-        // Calculate offsets accounting for all FVF components
-        size_t offset = 0;
-        size_t position_offset = 0;
-        size_t normal_offset = 0;
-        size_t color_offset = 0;
-        size_t tex_offset = 0;
-
-        if (has_xyz) { position_offset = offset; offset += 12; }
-        if (has_xyzrhw) { position_offset = offset; offset += 16; }
-        if (has_normal) { normal_offset = offset; offset += 12; }
-        if (has_diffuse) { color_offset = offset; offset += 4; }
-        tex_offset = offset;
+        size_t position_offset = 0, normal_offset = 0, color_offset = 0, tex_offset = 0;
+        size_t off = 0;
+        if (has_xyz)    { position_offset = off; off += 12; }
+        if (has_xyzrhw) { position_offset = off; off += 16; }
+        if (has_normal) { normal_offset = off; off += 12; }
+        if (has_diffuse){ color_offset  = off; off += 4; }
+        tex_offset = off;
 
         GLsizei stride = m_current_stride;
 
-        if ((has_xyz || has_xyzrhw) && g_position_location != -1) {
-            glEnableVertexAttribArray(g_position_location);
-            glVertexAttribPointer(g_position_location, has_xyzrhw ? 4 : 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset);
+        if (has_xyz || has_xyzrhw) {
+            glEnableVertexAttribArray(ATTRIB_POSITION);
+            glVertexAttribPointer(ATTRIB_POSITION, has_xyzrhw ? 4 : 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset);
         }
 
-        // Normal attribute for FFP lighting
-        if (has_normal && g_normal_location != -1) {
-            glEnableVertexAttribArray(g_normal_location);
-            glVertexAttribPointer(g_normal_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset);
-        } else if (g_normal_location != -1) {
-            glDisableVertexAttribArray(g_normal_location);
-            glVertexAttrib3f(g_normal_location, 0.0f, 0.0f, 1.0f);
-        }
-
-        // D3D9 FFP Lighting
-        bool lighting_enabled = has_normal && !has_xyzrhw && m_render_states[D3DRS_LIGHTING];
-        if (lighting_enabled) {
-            glUniform1i(g_lighting_enabled_uniform, 1);
-            SetFFPLightingUniforms(&m_world, m_render_states);
-
-            glDisableVertexAttribArray(g_color_location);
-            glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (has_normal) {
+            glEnableVertexAttribArray(ATTRIB_NORMAL);
+            glVertexAttribPointer(ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset);
         } else {
-            glUniform1i(g_lighting_enabled_uniform, 0);
-            // Always set world matrix for clip plane (v_position_world) even without lighting
-            gl_set_matrix_uniform(g_world_uniform, &m_world);
+            glDisableVertexAttribArray(ATTRIB_NORMAL);
+            glVertexAttrib3f(ATTRIB_NORMAL, 0.0f, 0.0f, 1.0f);
+        }
 
-            if (has_diffuse && g_color_location != -1) {
-                glEnableVertexAttribArray(g_color_location);
-                glVertexAttribPointer(g_color_location, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset);
-            } else if (g_color_location != -1) {
-                glDisableVertexAttribArray(g_color_location);
-                glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (key.use_lighting) {
+            SetFFPLightingUniforms(*U, &m_world, m_render_states);
+            glDisableVertexAttribArray(ATTRIB_COLOR);
+            glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
+        } else {
+            gl_set_matrix_uniform(U->world, &m_world);
+            if (has_diffuse) {
+                glEnableVertexAttribArray(ATTRIB_COLOR);
+                glVertexAttribPointer(ATTRIB_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset);
+            } else {
+                glDisableVertexAttribArray(ATTRIB_COLOR);
+                glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
             }
         }
 
-        if (tex_count > 0 && g_texcoord_location != -1) {
-            glEnableVertexAttribArray(g_texcoord_location);
-            glVertexAttribPointer(g_texcoord_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset);
-        } else if (g_texcoord_location != -1) {
-            glDisableVertexAttribArray(g_texcoord_location);
-            glVertexAttrib2f(g_texcoord_location, 0.0f, 0.0f);
+        if (tex_count > 0) {
+            glEnableVertexAttribArray(ATTRIB_TEXCOORD);
+            glVertexAttribPointer(ATTRIB_TEXCOORD, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset);
+        } else {
+            glDisableVertexAttribArray(ATTRIB_TEXCOORD);
+            glVertexAttrib2f(ATTRIB_TEXCOORD, 0.0f, 0.0f);
         }
 
-        // Texcoord1 - explicitly disable to avoid stale state
-        if (g_texcoord1_location != -1) {
-            glDisableVertexAttribArray(g_texcoord1_location);
-            glVertexAttrib2f(g_texcoord1_location, 0.0f, 0.0f);
-        }
+        glDisableVertexAttribArray(ATTRIB_TEXCOORD1);
+        glVertexAttrib2f(ATTRIB_TEXCOORD1, 0.0f, 0.0f);
 
-        // Texture setup
         if (g_texture_stages[0] != 0 && tex_count > 0) {
             glActiveTexture(GL_TEXTURE0);
             if (g_cached_texture != g_texture_stages[0]) {
@@ -1589,27 +1622,22 @@ public:
                 g_cached_texture = g_texture_stages[0];
             }
             ApplySamplerStates(0);
-            glUniform1i(g_texture_uniform, 0);
-            glUniform1i(g_use_texture_uniform, 1);
+            if (U->texture_unit != -1) glUniform1i(U->texture_unit, 0);
+            if (U->use_texture  != -1) glUniform1i(U->use_texture, 1);
         } else {
-            glUniform1i(g_use_texture_uniform, 0);
+            if (U->use_texture != -1) glUniform1i(U->use_texture, 0);
         }
 
-        // Alpha test
-        glUniform1i(g_alpha_test_enabled_uniform, m_alpha_test_enabled ? 1 : 0);
-        glUniform1f(g_alpha_ref_uniform, (float)m_alpha_ref);
-
-        // Disable lightmap
-        glUniform1i(g_use_lightmap_uniform, 0);
+        if (key.use_alpha_test && U->alpha_ref != -1)
+            glUniform1f(U->alpha_ref, (float)m_alpha_ref);
 
         GLenum type = GL_TRIANGLES;
         UINT vcount = 0;
-        if (PrimitiveType == D3DPT_TRIANGLELIST) { type = GL_TRIANGLES; vcount = PrimitiveCount * 3; }
+        if (PrimitiveType == D3DPT_TRIANGLELIST)  { type = GL_TRIANGLES;      vcount = PrimitiveCount * 3; }
         else if (PrimitiveType == D3DPT_TRIANGLESTRIP) { type = GL_TRIANGLE_STRIP; vcount = PrimitiveCount + 2; }
-        else if (PrimitiveType == D3DPT_TRIANGLEFAN) { type = GL_TRIANGLE_FAN; vcount = PrimitiveCount + 2; }
+        else if (PrimitiveType == D3DPT_TRIANGLEFAN)   { type = GL_TRIANGLE_FAN;   vcount = PrimitiveCount + 2; }
 
         glDrawArrays(type, StartVertex, vcount);
-
         return D3D_OK;
     }
     
@@ -1787,29 +1815,38 @@ static void ApplySamplerStates(DWORD Sampler) {
                                    UINT VertexStreamZeroStride) override {
         if (!pVertexStreamZeroData) return -1;
 
-        if (g_shader_program == 0) init_shaders();
+        if (!g_shaders_initialized) init_shaders();
 
-        // State Caching: Only call glUseProgram if program changed
-        if (g_cached_program != g_shader_program) {
-            glUseProgram(g_shader_program);
-            g_cached_program = g_shader_program;
-        }
+        bool has_xyz_up    = (g_current_fvf & D3DFVF_XYZ) != 0;
+        bool has_xyzrhw_up = (g_current_fvf & D3DFVF_XYZRHW) != 0;
+        bool has_normal_up = (g_current_fvf & D3DFVF_NORMAL) != 0;
+        bool has_diffuse_up= (g_current_fvf & D3DFVF_DIFFUSE) != 0;
+        int  tex_count_up  = (g_current_fvf >> 8) & 0xF;
 
-        // FBO Y-flip and clip plane uniforms
-        glUniform1i(g_fbo_flip_y_uniform, m_fbo_rendering ? 1 : 0);
-        glUniform1i(g_clip_plane_enabled_uniform, m_clip_plane_enabled ? 1 : 0);
-        if (m_clip_plane_enabled) glUniform4fv(g_clip_plane_uniform, 1, m_clip_planes[0]);
+        ShaderKey key_up{};
+        key_up.use_fog        = m_fog_enabled && !has_xyzrhw_up;
+        key_up.use_lighting   = has_normal_up && !has_xyzrhw_up && (bool)m_render_states[D3DRS_LIGHTING];
+        key_up.use_clip_plane = m_clip_plane_enabled;
+        key_up.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw_up;
+        key_up.use_lightmap   = false;
+        key_up.use_fbo_flip   = m_fbo_rendering;
+        const VariantUniforms* U_up = ActivateVariant(key_up);
+        if (!U_up) return -1;
+
+        if (m_clip_plane_enabled && U_up->clip_plane != -1)
+            glUniform4fv(U_up->clip_plane, 1, m_clip_planes[0]);
 
         EnsureUPBuffers();
         CHECK_GL_ERROR(glBindBuffer(GL_ARRAY_BUFFER, g_up_vbo));
         CHECK_GL_ERROR(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)); // No indices for UP
 
-        // Dynamic FVF Parsing
-        bool has_xyz = (g_current_fvf & D3DFVF_XYZ) != 0;
-        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
-        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
-        bool has_diffuse = (g_current_fvf & D3DFVF_DIFFUSE) != 0;
-        int tex_count = (g_current_fvf >> 8) & 0xF;
+        // Reuse the pre-computed FVF flags (already computed above for ShaderKey)
+        bool has_xyz    = has_xyz_up;
+        bool has_xyzrhw = has_xyzrhw_up;
+        bool has_normal = has_normal_up;
+        bool has_diffuse= has_diffuse_up;
+        int  tex_count  = tex_count_up;
+        const VariantUniforms* U = U_up;
 
         GLsizei stride = 0;
         size_t position_offset = 0;
@@ -1824,7 +1861,7 @@ static void ApplySamplerStates(DWORD Sampler) {
         if (has_diffuse) { color_offset = stride; stride += 4; }
         tex_offset = stride;
         stride += tex_count * 8;
-        
+
         if (VertexStreamZeroStride > 0) stride = VertexStreamZeroStride;
 
         // Override Viewport for UI rendering to ensure it covers the full canvas
@@ -1879,7 +1916,7 @@ static void ApplySamplerStates(DWORD Sampler) {
 
             memset(&mvp, 0, sizeof(D3DMATRIX));
             mvp.m[0][0] = 2.0f / sw;
-            mvp.m[1][1] = -2.0f / sh; 
+            mvp.m[1][1] = -2.0f / sh;
             mvp.m[3][0] = -1.0f;
             mvp.m[3][1] = 1.0f;
             mvp.m[2][2] = 1.0f;
@@ -1898,61 +1935,43 @@ static void ApplySamplerStates(DWORD Sampler) {
             glFrontFace(GL_CW);
         }
 
-        gl_set_matrix_uniform(g_mvp_uniform, &mvp);
+        gl_set_matrix_uniform(U->mvp, &mvp);
 
-        if (g_texture_factor_uniform != -1) {
+        if (U->texture_factor != -1) {
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
             float a = ((m_texture_factor >> 24) & 0xFF) / 255.0f;
-            glUniform4f(g_texture_factor_uniform, r, g, b, a);
+            glUniform4f(U->texture_factor, r, g, b, a);
         }
 
         // Set mipmap LOD bias (D3D9 stores float as DWORD via type-punning).
         // WebGL/OpenGL's LOD calculation uses a "max" rule that tends to select
         // lower-res mip levels compared to D3D9 on the same hardware. An additional
         // -0.75 offset compensates for this difference.
-        if (g_lod_bias_uniform != -1) {
+        if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
             float lod_bias;
             memcpy(&lod_bias, &bias_bits, sizeof(float));
             lod_bias -= 0.75f;
-            glUniform1f(g_lod_bias_uniform, lod_bias);
+            glUniform1f(U->lod_bias, lod_bias);
         }
 
-        // Set Stage 0 texture stage states
-        if (g_stage0_colorop_uniform != -1) {
-            glUniform1i(g_stage0_colorop_uniform, g_texture_stage_states[0][D3DTSS_COLOROP]);
-        }
-        if (g_stage0_colorarg1_uniform != -1) {
-            glUniform1i(g_stage0_colorarg1_uniform, g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        }
-        if (g_stage0_colorarg2_uniform != -1) {
-            glUniform1i(g_stage0_colorarg2_uniform, g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        }
-        if (g_stage0_alphaop_uniform != -1) {
-            glUniform1i(g_stage0_alphaop_uniform, g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        }
-        if (g_stage0_alphaarg1_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg1_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        }
-        if (g_stage0_alphaarg2_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg2_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
-        }
+        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
-        // Fog uniforms
-        {
-            bool apply_fog = m_fog_enabled && !(g_current_fvf & D3DFVF_XYZRHW);
-            glUniform1i(g_fog_enabled_uniform, apply_fog ? 1 : 0);
-            if (apply_fog) {
-                float r = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-                float g_c = ((m_fog_color >> 8) & 0xFF) / 255.0f;
-                float b = (m_fog_color & 0xFF) / 255.0f;
-                glUniform3f(g_fog_color_uniform, r, g_c, b);
-                glUniform1f(g_fog_start_uniform, m_fog_start);
-                glUniform1f(g_fog_end_uniform, m_fog_end);
-                gl_set_matrix_uniform(g_view_model_uniform, &view_model);
-            }
+        if (key_up.use_fog) {
+            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+            float b   = ( m_fog_color        & 0xFF) / 255.0f;
+            glUniform3f(U->fog_color, r, g_c, b);
+            glUniform1f(U->fog_start, m_fog_start);
+            glUniform1f(U->fog_end,   m_fog_end);
+            gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
         const uint8_t* vertex_data = static_cast<const uint8_t*>(pVertexStreamZeroData);
@@ -2003,60 +2022,56 @@ static void ApplySamplerStates(DWORD Sampler) {
         
         // Enable/Set Pointers (Use offsets!)
         if (has_xyzrhw) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_position_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_position_location, 4, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_POSITION));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_POSITION, 4, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
         } else if (has_xyz) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_position_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_position_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_POSITION));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_POSITION, 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
         }
 
         // Normal attribute for FFP lighting
-        if (has_normal && g_normal_location != -1) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_normal_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_normal_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset));
-        } else if (g_normal_location != -1) {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_normal_location));
-            CHECK_GL_ERROR(glVertexAttrib3f(g_normal_location, 0.0f, 0.0f, 1.0f));
+        if (has_normal) {
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_NORMAL));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset));
+        } else {
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_NORMAL));
+            CHECK_GL_ERROR(glVertexAttrib3f(ATTRIB_NORMAL, 0.0f, 0.0f, 1.0f));
         }
 
         // D3D9 FFP Lighting: when FVF has NORMAL and D3DRS_LIGHTING is TRUE
-        bool lighting_enabled = has_normal && !has_xyzrhw && m_render_states[D3DRS_LIGHTING];
-        if (lighting_enabled) {
-            CHECK_GL_ERROR(glUniform1i(g_lighting_enabled_uniform, 1));
-            SetFFPLightingUniforms(&m_world, m_render_states);
+        if (key_up.use_lighting) {
+            SetFFPLightingUniforms(*U, &m_world, m_render_states);
 
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_color_location));
-            CHECK_GL_ERROR(glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f));
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
+            CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
         } else {
-            CHECK_GL_ERROR(glUniform1i(g_lighting_enabled_uniform, 0));
-            // Always set world matrix for clip plane (v_position_world) even without lighting
-            gl_set_matrix_uniform(g_world_uniform, &m_world);
+            gl_set_matrix_uniform(U->world, &m_world);
 
             if (has_diffuse) {
-                CHECK_GL_ERROR(glEnableVertexAttribArray(g_color_location));
-                CHECK_GL_ERROR(glVertexAttribPointer(g_color_location, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset));
+                CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_COLOR));
+                CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset));
             } else {
-                CHECK_GL_ERROR(glDisableVertexAttribArray(g_color_location));
-                CHECK_GL_ERROR(glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f));
+                CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
+                CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
             }
         }
 
         if (tex_count > 0) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_texcoord_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_texcoord_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_TEXCOORD));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_TEXCOORD, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset));
         } else {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_texcoord_location));
-            CHECK_GL_ERROR(glVertexAttrib2f(g_texcoord_location, 0.0f, 0.0f));
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_TEXCOORD));
+            CHECK_GL_ERROR(glVertexAttrib2f(ATTRIB_TEXCOORD, 0.0f, 0.0f));
         }
 
         if (tex_count > 1) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_texcoord1_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_texcoord1_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)(tex_offset + 8)));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_TEXCOORD1));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_TEXCOORD1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(tex_offset + 8)));
         } else {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_texcoord1_location));
-            CHECK_GL_ERROR(glVertexAttrib2f(g_texcoord1_location, 0.0f, 0.0f));
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_TEXCOORD1));
+            CHECK_GL_ERROR(glVertexAttrib2f(ATTRIB_TEXCOORD1, 0.0f, 0.0f));
         }
-        
+
         // Texture setup
         if (g_texture_stages[0] != 0 && tex_count > 0) {
             CHECK_GL_ERROR(glActiveTexture(GL_TEXTURE0));
@@ -2067,8 +2082,8 @@ static void ApplySamplerStates(DWORD Sampler) {
                 g_cached_texture = g_texture_stages[0];
             }
 
-            CHECK_GL_ERROR(glUniform1i(g_texture_uniform, 0));
-            CHECK_GL_ERROR(glUniform1i(g_use_texture_uniform, 1));
+            if (U->texture_unit != -1) CHECK_GL_ERROR(glUniform1i(U->texture_unit, 0));
+            if (U->use_texture  != -1) CHECK_GL_ERROR(glUniform1i(U->use_texture, 1));
 
             // Apply D3D sampler states (Filter, Wrap)
             ApplySamplerStates(0);
@@ -2082,14 +2097,11 @@ static void ApplySamplerStates(DWORD Sampler) {
                 CHECK_GL_ERROR(glBindTexture(GL_TEXTURE_2D, 0));
                 g_cached_texture = 0;
             }
-            CHECK_GL_ERROR(glUniform1i(g_use_texture_uniform, 0));
+            if (U->use_texture != -1) CHECK_GL_ERROR(glUniform1i(U->use_texture, 0));
         }
 
-        CHECK_GL_ERROR(glUniform1i(g_alpha_test_enabled_uniform, m_alpha_test_enabled ? 1 : 0));
-        CHECK_GL_ERROR(glUniform1f(g_alpha_ref_uniform, (float)m_alpha_ref));
-
-        // Disable lightmap to avoid stale state from DrawIndexedPrimitive
-        CHECK_GL_ERROR(glUniform1i(g_use_lightmap_uniform, 0));
+        if (key_up.use_alpha_test && U->alpha_ref != -1)
+            CHECK_GL_ERROR(glUniform1f(U->alpha_ref, (float)m_alpha_ref));
 
         // Draw
         GLenum gl_primitive_type = GL_TRIANGLES;
@@ -2132,13 +2144,27 @@ static void ApplySamplerStates(DWORD Sampler) {
                                            UINT VertexStreamZeroStride) override {
         if (!pVertexStreamZeroData || !pIndexData) return -1;
 
-        if (g_shader_program == 0) init_shaders();
-        glUseProgram(g_shader_program);
+        if (!g_shaders_initialized) init_shaders();
 
-        // FBO Y-flip and clip plane uniforms
-        glUniform1i(g_fbo_flip_y_uniform, m_fbo_rendering ? 1 : 0);
-        glUniform1i(g_clip_plane_enabled_uniform, m_clip_plane_enabled ? 1 : 0);
-        if (m_clip_plane_enabled) glUniform4fv(g_clip_plane_uniform, 1, m_clip_planes[0]);
+        {
+        bool has_xyz_diup    = (g_current_fvf & D3DFVF_XYZ) != 0;
+        bool has_xyzrhw_diup = (g_current_fvf & D3DFVF_XYZRHW) != 0;
+        bool has_normal_diup = (g_current_fvf & D3DFVF_NORMAL) != 0;
+        bool has_diffuse_diup= (g_current_fvf & D3DFVF_DIFFUSE) != 0;
+        int  tex_count_diup  = (g_current_fvf >> 8) & 0xF;
+
+        ShaderKey key_diup{};
+        key_diup.use_fog        = m_fog_enabled && !has_xyzrhw_diup;
+        key_diup.use_lighting   = has_normal_diup && !has_xyzrhw_diup && (bool)m_render_states[D3DRS_LIGHTING];
+        key_diup.use_clip_plane = m_clip_plane_enabled;
+        key_diup.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw_diup;
+        key_diup.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count_diup > 1) && !has_xyzrhw_diup;
+        key_diup.use_fbo_flip   = m_fbo_rendering;
+        const VariantUniforms* U_diup = ActivateVariant(key_diup);
+        if (!U_diup) return -1;
+
+        if (m_clip_plane_enabled && U_diup->clip_plane != -1)
+            glUniform4fv(U_diup->clip_plane, 1, m_clip_planes[0]);
 
         EnsureUPBuffers();
         CHECK_GL_ERROR(glBindBuffer(GL_ARRAY_BUFFER, g_up_vbo));
@@ -2147,96 +2173,76 @@ static void ApplySamplerStates(DWORD Sampler) {
         // Respect game's blend state (set via SetRenderState before this draw call)
 
         // Calculate MVP
-        D3DMATRIX view_model, mvp;
+        D3DMATRIX view_model_diup, mvp_diup;
         if (g_current_fvf & D3DFVF_XYZRHW) {
             float vw = (g_viewport.Width > 0) ? (float)g_viewport.Width : (float)g_logical_width;
             float vh = (g_viewport.Height > 0) ? (float)g_viewport.Height : (float)g_logical_height;
 
-            memset(&mvp, 0, sizeof(D3DMATRIX));
-            mvp.m[0][0] = 2.0f / vw;
-            mvp.m[3][0] = -1.0f;
-            mvp.m[1][1] = -2.0f / vh;
-            mvp.m[3][1] = 1.0f;
-            mvp.m[2][2] = 1.0f;
-            mvp.m[3][3] = 1.0f;
+            memset(&mvp_diup, 0, sizeof(D3DMATRIX));
+            mvp_diup.m[0][0] = 2.0f / vw;
+            mvp_diup.m[3][0] = -1.0f;
+            mvp_diup.m[1][1] = -2.0f / vh;
+            mvp_diup.m[3][1] = 1.0f;
+            mvp_diup.m[2][2] = 1.0f;
+            mvp_diup.m[3][3] = 1.0f;
         } else {
-            matrix_multiply(&view_model, &m_world, &m_view);
-            matrix_multiply(&mvp, &view_model, &m_projection);
+            matrix_multiply(&view_model_diup, &m_world, &m_view);
+            matrix_multiply(&mvp_diup, &view_model_diup, &m_projection);
         }
 
         // Winding detection: D3D9 auto-flips culling for mirrored transforms; we emulate it
         if (!(g_current_fvf & D3DFVF_XYZRHW)) {
-            bool mirror = (det3x3(view_model) < 0.0f);
+            bool mirror = (det3x3(view_model_diup) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
             glFrontFace(GL_CW);
         }
 
-        gl_set_matrix_uniform(g_mvp_uniform, &mvp);
+        gl_set_matrix_uniform(U_diup->mvp, &mvp_diup);
 
-        // Set texture factor
-        if (g_texture_factor_uniform != -1) {
+        if (U_diup->texture_factor != -1) {
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
             float a = ((m_texture_factor >> 24) & 0xFF) / 255.0f;
-            glUniform4f(g_texture_factor_uniform, r, g, b, a);
+            glUniform4f(U_diup->texture_factor, r, g, b, a);
         }
 
         // Set mipmap LOD bias (D3D9 stores float as DWORD via type-punning).
         // WebGL/OpenGL's LOD calculation uses a "max" rule that tends to select
         // lower-res mip levels compared to D3D9 on the same hardware. An additional
         // -0.75 offset compensates for this difference.
-        if (g_lod_bias_uniform != -1) {
+        if (U_diup->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
             float lod_bias;
             memcpy(&lod_bias, &bias_bits, sizeof(float));
             lod_bias -= 0.75f;
-            glUniform1f(g_lod_bias_uniform, lod_bias);
+            glUniform1f(U_diup->lod_bias, lod_bias);
         }
 
-        // Set Stage 0 texture stage states
-        if (g_stage0_colorop_uniform != -1) {
-            glUniform1i(g_stage0_colorop_uniform, g_texture_stage_states[0][D3DTSS_COLOROP]);
-        }
+        if (U_diup->stage0_colorop   != -1) glUniform1i(U_diup->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        if (U_diup->stage0_colorarg1 != -1) glUniform1i(U_diup->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        if (U_diup->stage0_colorarg2 != -1) glUniform1i(U_diup->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        if (U_diup->stage0_alphaop   != -1) glUniform1i(U_diup->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        if (U_diup->stage0_alphaarg1 != -1) glUniform1i(U_diup->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        if (U_diup->stage0_alphaarg2 != -1) glUniform1i(U_diup->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
-        if (g_stage0_colorarg1_uniform != -1) {
-            glUniform1i(g_stage0_colorarg1_uniform, g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        }
-        if (g_stage0_colorarg2_uniform != -1) {
-            glUniform1i(g_stage0_colorarg2_uniform, g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        }
-        if (g_stage0_alphaop_uniform != -1) {
-            glUniform1i(g_stage0_alphaop_uniform, g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        }
-        if (g_stage0_alphaarg1_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg1_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        }
-        if (g_stage0_alphaarg2_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg2_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
-        }
-
-        // Fog uniforms
-        {
-            bool apply_fog = m_fog_enabled && !(g_current_fvf & D3DFVF_XYZRHW);
-            glUniform1i(g_fog_enabled_uniform, apply_fog ? 1 : 0);
-            if (apply_fog) {
-                float r = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-                float g_c = ((m_fog_color >> 8) & 0xFF) / 255.0f;
-                float b = (m_fog_color & 0xFF) / 255.0f;
-                glUniform3f(g_fog_color_uniform, r, g_c, b);
-                glUniform1f(g_fog_start_uniform, m_fog_start);
-                glUniform1f(g_fog_end_uniform, m_fog_end);
-                gl_set_matrix_uniform(g_view_model_uniform, &view_model);
-            }
+        if (key_diup.use_fog) {
+            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+            float b   = ( m_fog_color        & 0xFF) / 255.0f;
+            glUniform3f(U_diup->fog_color, r, g_c, b);
+            glUniform1f(U_diup->fog_start, m_fog_start);
+            glUniform1f(U_diup->fog_end,   m_fog_end);
+            gl_set_matrix_uniform(U_diup->view_model, &view_model_diup);
         }
 
         // Dynamic FVF Parsing
-        bool has_xyz = (g_current_fvf & D3DFVF_XYZ) != 0;
-        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
-        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
-        bool has_diffuse = (g_current_fvf & D3DFVF_DIFFUSE) != 0;
-        int tex_count = (g_current_fvf >> 8) & 0xF;
+        bool has_xyz     = has_xyz_diup;
+        bool has_xyzrhw  = has_xyzrhw_diup;
+        bool has_normal  = has_normal_diup;
+        bool has_diffuse = has_diffuse_diup;
+        int  tex_count   = tex_count_diup;
 
         GLsizei stride = 0;
         size_t position_offset = 0;
@@ -2319,59 +2325,55 @@ static void ApplySamplerStates(DWORD Sampler) {
          // Enable/Set Pointers (Use offsets!)
         if (has_xyzrhw) {
             // [IMPORTANT] Pass all 4 components for XYZRHW to properly set gl_Position.w
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_position_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_position_location, 4, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_POSITION));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_POSITION, 4, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
         } else if (has_xyz) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_position_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_position_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_POSITION));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_POSITION, 3, GL_FLOAT, GL_FALSE, stride, (void*)position_offset));
         }
 
         // Normal attribute for FFP lighting
-        if (has_normal && g_normal_location != -1) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_normal_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_normal_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset));
-        } else if (g_normal_location != -1) {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_normal_location));
-            CHECK_GL_ERROR(glVertexAttrib3f(g_normal_location, 0.0f, 0.0f, 1.0f));
+        if (has_normal) {
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_NORMAL));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, stride, (void*)normal_offset));
+        } else {
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_NORMAL));
+            CHECK_GL_ERROR(glVertexAttrib3f(ATTRIB_NORMAL, 0.0f, 0.0f, 1.0f));
         }
 
         // D3D9 FFP Lighting: when FVF has NORMAL and D3DRS_LIGHTING is TRUE
-        bool lighting_enabled = has_normal && !has_xyzrhw && m_render_states[D3DRS_LIGHTING];
-        if (lighting_enabled) {
-            CHECK_GL_ERROR(glUniform1i(g_lighting_enabled_uniform, 1));
-            SetFFPLightingUniforms(&m_world, m_render_states);
+        if (key_diup.use_lighting) {
+            SetFFPLightingUniforms(*U_diup, &m_world, m_render_states);
 
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_color_location));
-            CHECK_GL_ERROR(glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f));
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
+            CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
         } else {
-            CHECK_GL_ERROR(glUniform1i(g_lighting_enabled_uniform, 0));
-            // Always set world matrix for clip plane (v_position_world) even without lighting
-            gl_set_matrix_uniform(g_world_uniform, &m_world);
+            gl_set_matrix_uniform(U_diup->world, &m_world);
 
             if (has_diffuse) {
-                CHECK_GL_ERROR(glEnableVertexAttribArray(g_color_location));
-                CHECK_GL_ERROR(glVertexAttribPointer(g_color_location, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset));
+                CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_COLOR));
+                CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)color_offset));
             } else {
-                CHECK_GL_ERROR(glDisableVertexAttribArray(g_color_location));
-                CHECK_GL_ERROR(glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f));
+                CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
+                CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
             }
         }
 
         if (tex_count > 0) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_texcoord_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_texcoord_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset));
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_TEXCOORD));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_TEXCOORD, 2, GL_FLOAT, GL_FALSE, stride, (void*)tex_offset));
         } else {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_texcoord_location));
-            CHECK_GL_ERROR(glVertexAttrib2f(g_texcoord_location, 0.0f, 0.0f));
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_TEXCOORD));
+            CHECK_GL_ERROR(glVertexAttrib2f(ATTRIB_TEXCOORD, 0.0f, 0.0f));
         }
 
         // Texcoord1 (second UV set) - must explicitly handle to avoid stale state
-        if (tex_count > 1 && g_texcoord1_location != -1) {
-            CHECK_GL_ERROR(glEnableVertexAttribArray(g_texcoord1_location));
-            CHECK_GL_ERROR(glVertexAttribPointer(g_texcoord1_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)(tex_offset + 8)));
-        } else if (g_texcoord1_location != -1) {
-            CHECK_GL_ERROR(glDisableVertexAttribArray(g_texcoord1_location));
-            CHECK_GL_ERROR(glVertexAttrib2f(g_texcoord1_location, 0.0f, 0.0f));
+        if (tex_count > 1) {
+            CHECK_GL_ERROR(glEnableVertexAttribArray(ATTRIB_TEXCOORD1));
+            CHECK_GL_ERROR(glVertexAttribPointer(ATTRIB_TEXCOORD1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(tex_offset + 8)));
+        } else {
+            CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_TEXCOORD1));
+            CHECK_GL_ERROR(glVertexAttrib2f(ATTRIB_TEXCOORD1, 0.0f, 0.0f));
         }
 
         // Texture setup
@@ -2384,8 +2386,8 @@ static void ApplySamplerStates(DWORD Sampler) {
                 g_cached_texture = g_texture_stages[0];
             }
 
-            CHECK_GL_ERROR(glUniform1i(g_texture_uniform, 0));
-            CHECK_GL_ERROR(glUniform1i(g_use_texture_uniform, 1));
+            if (U_diup->texture_unit != -1) CHECK_GL_ERROR(glUniform1i(U_diup->texture_unit, 0));
+            if (U_diup->use_texture  != -1) CHECK_GL_ERROR(glUniform1i(U_diup->use_texture, 1));
 
             // Apply D3D sampler states (Filter, Wrap)
             ApplySamplerStates(0);
@@ -2399,24 +2401,22 @@ static void ApplySamplerStates(DWORD Sampler) {
                 CHECK_GL_ERROR(glBindTexture(GL_TEXTURE_2D, 0));
                 g_cached_texture = 0;
             }
-            CHECK_GL_ERROR(glUniform1i(g_use_texture_uniform, 0));
+            if (U_diup->use_texture != -1) CHECK_GL_ERROR(glUniform1i(U_diup->use_texture, 0));
         }
 
-        CHECK_GL_ERROR(glUniform1i(g_alpha_test_enabled_uniform, m_alpha_test_enabled ? 1 : 0));
-        CHECK_GL_ERROR(glUniform1f(g_alpha_ref_uniform, (float)m_alpha_ref));
+        if (key_diup.use_alpha_test && U_diup->alpha_ref != -1)
+            CHECK_GL_ERROR(glUniform1f(U_diup->alpha_ref, (float)m_alpha_ref));
 
-        // Stage 1 / Lightmap setup - must explicitly set to avoid stale state from DrawIndexedPrimitive
-        if (g_texture_stages[1] != 0 && tex_count > 1) {
+        // Stage 1 / Lightmap setup
+        if (key_diup.use_lightmap) {
             CHECK_GL_ERROR(glActiveTexture(GL_TEXTURE1));
             CHECK_GL_ERROR(glBindTexture(GL_TEXTURE_2D, g_texture_stages[1]));
             g_last_bound_lightmap_id = g_texture_stages[1];
-            CHECK_GL_ERROR(glUniform1i(g_texture_lm_uniform, 1));
-            CHECK_GL_ERROR(glUniform1i(g_use_lightmap_uniform, 1));
+            if (U_diup->texture_lm_unit != -1) CHECK_GL_ERROR(glUniform1i(U_diup->texture_lm_unit, 1));
+            if (U_diup->use_lightmap    != -1) CHECK_GL_ERROR(glUniform1i(U_diup->use_lightmap, 1));
             DWORD op = g_texture_stage_states[1][D3DTSS_COLOROP];
-            CHECK_GL_ERROR(glUniform1i(g_stage1_op_uniform, op));
+            if (U_diup->stage1_op != -1) CHECK_GL_ERROR(glUniform1i(U_diup->stage1_op, op));
             CHECK_GL_ERROR(glActiveTexture(GL_TEXTURE0));
-        } else {
-            CHECK_GL_ERROR(glUniform1i(g_use_lightmap_uniform, 0));
         }
 
         GLenum gl_primitive_type = GL_TRIANGLES;
@@ -2434,6 +2434,7 @@ static void ApplySamplerStates(DWORD Sampler) {
         CHECK_GL_ERROR(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
 
         // Blend state is managed by game's SetRenderState calls
+        } // end DrawIndexedPrimitiveUP scope
 
         return D3D_OK;
     }
@@ -2889,30 +2890,44 @@ static void ApplySamplerStates(DWORD Sampler) {
                                         UINT NumVertices,
                                         UINT startIndex,
                                         UINT primCount) override {
-        if (g_shader_program == 0) init_shaders();
-        glUseProgram(g_shader_program);
-
-        // FBO Y-flip and clip plane uniforms
-        glUniform1i(g_fbo_flip_y_uniform, m_fbo_rendering ? 1 : 0);
-        glUniform1i(g_clip_plane_enabled_uniform, m_clip_plane_enabled ? 1 : 0);
-        if (m_clip_plane_enabled) glUniform4fv(g_clip_plane_uniform, 1, m_clip_planes[0]);
+        if (!g_shaders_initialized) init_shaders();
 
         if (m_current_vertex_buffer == 0 || m_current_index_buffer == 0) return -1;
 
+        // Dynamic FVF Parsing
+        bool has_xyz    = (g_current_fvf & D3DFVF_XYZ) != 0;
+        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
+        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
+        bool has_diffuse= (g_current_fvf & D3DFVF_DIFFUSE) != 0;
+        int  tex_count  = (g_current_fvf >> 8) & 0xF;
+
+        ShaderKey key_di{};
+        key_di.use_fog        = m_fog_enabled && !has_xyzrhw;
+        key_di.use_lighting   = has_normal && !has_xyzrhw && (bool)m_render_states[D3DRS_LIGHTING];
+        key_di.use_clip_plane = m_clip_plane_enabled;
+        key_di.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw;
+        key_di.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count > 1) && !has_xyzrhw;
+        key_di.use_fbo_flip   = m_fbo_rendering;
+        const VariantUniforms* U = ActivateVariant(key_di);
+        if (!U) return -1;
+
+        if (m_clip_plane_enabled && U->clip_plane != -1)
+            glUniform4fv(U->clip_plane, 1, m_clip_planes[0]);
+
         // Calculate MVP
         D3DMATRIX view_model, mvp;
-        if (g_current_fvf & D3DFVF_XYZRHW) {
+        if (has_xyzrhw) {
             float sw = (m_current_rt) ? (float)m_current_rt->m_width : (float)g_logical_width;
             float sh = (m_current_rt) ? (float)m_current_rt->m_height : (float)g_logical_height;
-            
+
             memset(&mvp, 0, sizeof(D3DMATRIX));
             mvp.m[0][0] = 2.0f / sw;
             mvp.m[1][1] = -2.0f / sh;
-            mvp.m[2][2] = 1.0f; 
+            mvp.m[2][2] = 1.0f;
             mvp.m[3][0] = -1.0f;
             mvp.m[3][1] = 1.0f;
             mvp.m[3][3] = 1.0f;
-            
+
             // 2D UI states
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2925,81 +2940,55 @@ static void ApplySamplerStates(DWORD Sampler) {
         }
 
         // Winding detection: D3D9 auto-flips culling for mirrored transforms; we emulate it
-        if (!(g_current_fvf & D3DFVF_XYZRHW)) {
+        if (!has_xyzrhw) {
             bool mirror = (det3x3(view_model) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
             glFrontFace(GL_CW);
         }
 
-        gl_set_matrix_uniform(g_mvp_uniform, &mvp);
+        gl_set_matrix_uniform(U->mvp, &mvp);
 
-        // Set texture factor
-        if (g_texture_factor_uniform != -1) {
+        if (U->texture_factor != -1) {
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
             float a = ((m_texture_factor >> 24) & 0xFF) / 255.0f;
-            glUniform4f(g_texture_factor_uniform, r, g, b, a);
+            glUniform4f(U->texture_factor, r, g, b, a);
         }
 
         // Set mipmap LOD bias (D3D9 stores float as DWORD via type-punning).
         // WebGL/OpenGL's LOD calculation uses a "max" rule that tends to select
         // lower-res mip levels compared to D3D9 on the same hardware. An additional
         // -0.75 offset compensates for this difference.
-        if (g_lod_bias_uniform != -1) {
+        if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
             float lod_bias;
             memcpy(&lod_bias, &bias_bits, sizeof(float));
             lod_bias -= 0.75f;
-            glUniform1f(g_lod_bias_uniform, lod_bias);
+            glUniform1f(U->lod_bias, lod_bias);
         }
 
-        // Set Stage 0 texture stage states
-        if (g_stage0_colorop_uniform != -1) {
-            glUniform1i(g_stage0_colorop_uniform, g_texture_stage_states[0][D3DTSS_COLOROP]);
-        }
-        if (g_stage0_colorarg1_uniform != -1) {
-            glUniform1i(g_stage0_colorarg1_uniform, g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        }
-        if (g_stage0_colorarg2_uniform != -1) {
-            glUniform1i(g_stage0_colorarg2_uniform, g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        }
-        if (g_stage0_alphaop_uniform != -1) {
-            glUniform1i(g_stage0_alphaop_uniform, g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        }
-        if (g_stage0_alphaarg1_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg1_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        }
-        if (g_stage0_alphaarg2_uniform != -1) {
-            glUniform1i(g_stage0_alphaarg2_uniform, g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
-        }
+        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
-        // Fog uniforms
-        {
-            bool apply_fog = m_fog_enabled && !(g_current_fvf & D3DFVF_XYZRHW);
-            glUniform1i(g_fog_enabled_uniform, apply_fog ? 1 : 0);
-            if (apply_fog) {
-                float r = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-                float g_c = ((m_fog_color >> 8) & 0xFF) / 255.0f;
-                float b = (m_fog_color & 0xFF) / 255.0f;
-                glUniform3f(g_fog_color_uniform, r, g_c, b);
-                glUniform1f(g_fog_start_uniform, m_fog_start);
-                glUniform1f(g_fog_end_uniform, m_fog_end);
-                gl_set_matrix_uniform(g_view_model_uniform, &view_model);
-            }
+        if (key_di.use_fog) {
+            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+            float b   = ( m_fog_color        & 0xFF) / 255.0f;
+            glUniform3f(U->fog_color, r, g_c, b);
+            glUniform1f(U->fog_start, m_fog_start);
+            glUniform1f(U->fog_end,   m_fog_end);
+            gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
         // Bind buffers
         glBindBuffer(GL_ARRAY_BUFFER, m_current_vertex_buffer);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_current_index_buffer);
-        
-        // Dynamic FVF Parsing
-        bool has_xyz = (g_current_fvf & D3DFVF_XYZ) != 0;
-        bool has_xyzrhw = (g_current_fvf & D3DFVF_XYZRHW) != 0;
-        bool has_normal = (g_current_fvf & D3DFVF_NORMAL) != 0;
-        bool has_diffuse = (g_current_fvf & D3DFVF_DIFFUSE) != 0;
-        int tex_count = (g_current_fvf >> 8) & 0xF;
 
         GLsizei stride = 0;
         size_t position_offset = 0;
@@ -3022,91 +3011,81 @@ static void ApplySamplerStates(DWORD Sampler) {
         size_t base_offset = BaseVertexIndex * stride;
 
         // Enable/Set Pointers with safety guards
-        if ((has_xyz || has_xyzrhw) && g_position_location != -1) {
-            glEnableVertexAttribArray(g_position_location);
+        if (has_xyz || has_xyzrhw) {
+            glEnableVertexAttribArray(ATTRIB_POSITION);
             GLint pos_component_count = has_xyzrhw ? 4 : 3;
-            glVertexAttribPointer(g_position_location, pos_component_count, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + position_offset));
+            glVertexAttribPointer(ATTRIB_POSITION, pos_component_count, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + position_offset));
         }
 
         // D3D9 FFP Lighting
-        bool lighting_enabled = has_normal && !has_xyzrhw && m_render_states[D3DRS_LIGHTING];
-        if (lighting_enabled) {
-            // Normal attribute
-            if (g_normal_location != -1) {
-                glEnableVertexAttribArray(g_normal_location);
-                glVertexAttribPointer(g_normal_location, 3, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + normal_offset));
-            }
+        if (key_di.use_lighting) {
+            glEnableVertexAttribArray(ATTRIB_NORMAL);
+            glVertexAttribPointer(ATTRIB_NORMAL, 3, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + normal_offset));
 
-            glUniform1i(g_lighting_enabled_uniform, 1);
-            SetFFPLightingUniforms(&m_world, m_render_states);
+            SetFFPLightingUniforms(*U, &m_world, m_render_states);
 
-            glDisableVertexAttribArray(g_color_location);
-            glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f);
+            glDisableVertexAttribArray(ATTRIB_COLOR);
+            glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
         } else {
-            glUniform1i(g_lighting_enabled_uniform, 0);
-            // Always set world matrix for clip plane (v_position_world) even without lighting
-            gl_set_matrix_uniform(g_world_uniform, &m_world);
-            if (g_normal_location != -1) {
-                glDisableVertexAttribArray(g_normal_location);
-            }
+            gl_set_matrix_uniform(U->world, &m_world);
+            glDisableVertexAttribArray(ATTRIB_NORMAL);
+            glVertexAttrib3f(ATTRIB_NORMAL, 0.0f, 0.0f, 1.0f);
 
-            if (has_diffuse && g_color_location != -1) {
-                glEnableVertexAttribArray(g_color_location);
-                glVertexAttribPointer(g_color_location, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)(base_offset + color_offset));
-            } else if (g_color_location != -1) {
-                glDisableVertexAttribArray(g_color_location);
-                glVertexAttrib4f(g_color_location, 1.0f, 1.0f, 1.0f, 1.0f);
+            if (has_diffuse) {
+                glEnableVertexAttribArray(ATTRIB_COLOR);
+                glVertexAttribPointer(ATTRIB_COLOR, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)(base_offset + color_offset));
+            } else {
+                glDisableVertexAttribArray(ATTRIB_COLOR);
+                glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
             }
         }
 
-        if (tex_count > 0 && g_texcoord_location != -1) {
-            glEnableVertexAttribArray(g_texcoord_location);
-            glVertexAttribPointer(g_texcoord_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + tex_offset));
-        } else if (g_texcoord_location != -1) {
-            glDisableVertexAttribArray(g_texcoord_location);
-            glVertexAttrib2f(g_texcoord_location, 0.0f, 0.0f);
+        if (tex_count > 0) {
+            glEnableVertexAttribArray(ATTRIB_TEXCOORD);
+            glVertexAttribPointer(ATTRIB_TEXCOORD, 2, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + tex_offset));
+        } else {
+            glDisableVertexAttribArray(ATTRIB_TEXCOORD);
+            glVertexAttrib2f(ATTRIB_TEXCOORD, 0.0f, 0.0f);
         }
 
-        if (tex_count > 1 && g_texcoord1_location != -1) {
-            glEnableVertexAttribArray(g_texcoord1_location);
-            glVertexAttribPointer(g_texcoord1_location, 2, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + tex_offset + 8));
-        } else if (g_texcoord1_location != -1) {
-            glDisableVertexAttribArray(g_texcoord1_location);
-            glVertexAttrib2f(g_texcoord1_location, 0.0f, 0.0f);
+        if (tex_count > 1) {
+            glEnableVertexAttribArray(ATTRIB_TEXCOORD1);
+            glVertexAttribPointer(ATTRIB_TEXCOORD1, 2, GL_FLOAT, GL_FALSE, stride, (void*)(base_offset + tex_offset + 8));
+        } else {
+            glDisableVertexAttribArray(ATTRIB_TEXCOORD1);
+            glVertexAttrib2f(ATTRIB_TEXCOORD1, 0.0f, 0.0f);
         }
-        
+
         // Texture setup
         if (g_texture_stages[0] != 0 && tex_count > 0) {
             glActiveTexture(GL_TEXTURE0);
-            
+
             // Optimization: Avoid redundant texture binding
             if (g_last_bound_texture_id != g_texture_stages[0]) {
                 glBindTexture(GL_TEXTURE_2D, g_texture_stages[0]);
                 g_last_bound_texture_id = g_texture_stages[0];
             }
-            
+
             // Apply cached sampler states
             ApplySamplerStates(0);
 
-            glUniform1i(g_texture_uniform, 0);
-            glUniform1i(g_use_texture_uniform, 1);
+            if (U->texture_unit  != -1) glUniform1i(U->texture_unit, 0);
+            if (U->use_texture   != -1) glUniform1i(U->use_texture, 1);
 
             // Texture transform
             if (g_texture_stage_states[0][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE) {
-                // D3D row-major matrices. Shader does u_tex_matrix * vec4(uv, 0, 1).
-                // We need to pass the matrix correctly.
-                glUniformMatrix4fv(g_tex_matrix_uniform, 1, GL_FALSE, &g_texture_matrices[0].m[0][0]);
-                glUniform1i(g_use_tex_matrix_uniform, 1);
+                if (U->tex_matrix     != -1) glUniformMatrix4fv(U->tex_matrix, 1, GL_FALSE, &g_texture_matrices[0].m[0][0]);
+                if (U->use_tex_matrix != -1) glUniform1i(U->use_tex_matrix, 1);
             } else {
-                glUniform1i(g_use_tex_matrix_uniform, 0);
+                if (U->use_tex_matrix != -1) glUniform1i(U->use_tex_matrix, 0);
             }
         } else {
-            glUniform1i(g_use_texture_uniform, 0);
-            glUniform1i(g_use_tex_matrix_uniform, 0);
+            if (U->use_texture   != -1) glUniform1i(U->use_texture, 0);
+            if (U->use_tex_matrix != -1) glUniform1i(U->use_tex_matrix, 0);
         }
 
         // Lightmap setup (Stage 1) - requires at least 2 texture coordinate sets
-        if (g_texture_stages[1] != 0 && tex_count > 1) {
+        if (key_di.use_lightmap) {
             glActiveTexture(GL_TEXTURE1);
             if (g_last_bound_lightmap_id != g_texture_stages[1]) {
                 glBindTexture(GL_TEXTURE_2D, g_texture_stages[1]);
@@ -3116,23 +3095,21 @@ static void ApplySamplerStates(DWORD Sampler) {
             // Apply sampler states for Stage 1 (reuse shared logic for mipmap awareness)
             ApplySamplerStates(1);
 
-            glUniform1i(g_texture_lm_uniform, 1);
-            glUniform1i(g_use_lightmap_uniform, 1);
+            if (U->texture_lm_unit != -1) glUniform1i(U->texture_lm_unit, 1);
+            if (U->use_lightmap    != -1) glUniform1i(U->use_lightmap, 1);
 
             // Apply texture stage operation mode
             DWORD op = g_texture_stage_states[1][D3DTSS_COLOROP];
-            glUniform1i(g_stage1_op_uniform, op);
+            if (U->stage1_op != -1) glUniform1i(U->stage1_op, op);
 
             // Restore active texture unit to TEXTURE0 so subsequent draw calls
             // (e.g., DrawIndexedPrimitiveUP/DrawPrimitiveUP) don't accidentally
             // operate on GL_TEXTURE1 when they assume TEXTURE0 is active.
             glActiveTexture(GL_TEXTURE0);
-        } else {
-            glUniform1i(g_use_lightmap_uniform, 0);
         }
 
-        glUniform1i(g_alpha_test_enabled_uniform, m_alpha_test_enabled ? 1 : 0);
-        glUniform1f(g_alpha_ref_uniform, (float)m_alpha_ref);
+        if (key_di.use_alpha_test && U->alpha_ref != -1)
+            glUniform1f(U->alpha_ref, (float)m_alpha_ref);
 
         // Draw
         GLenum gl_primitive_type = GL_TRIANGLES;
@@ -3154,11 +3131,11 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         glDrawElements(gl_primitive_type, index_count, gl_index_type, indices);
 
-        glDisableVertexAttribArray(g_position_location);
-        glDisableVertexAttribArray(g_color_location);
-        glDisableVertexAttribArray(g_texcoord_location);
-        glDisableVertexAttribArray(g_texcoord1_location);
-        if (g_normal_location != -1) glDisableVertexAttribArray(g_normal_location);
+        glDisableVertexAttribArray(ATTRIB_POSITION);
+        glDisableVertexAttribArray(ATTRIB_COLOR);
+        glDisableVertexAttribArray(ATTRIB_TEXCOORD);
+        glDisableVertexAttribArray(ATTRIB_TEXCOORD1);
+        glDisableVertexAttribArray(ATTRIB_NORMAL);
 
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
