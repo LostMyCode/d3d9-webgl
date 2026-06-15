@@ -387,6 +387,40 @@ static uint32_t   g_active_variant_key = 0xFFFFFFFF;
 static GLuint     g_active_program     = 0;
 static bool       g_shaders_initialized = false;
 
+// Per-draw-call uniform value cache: skip glUniform* when value unchanged.
+// Uses bool valid flags instead of sentinel values to avoid collision with
+// legitimate D3D values (e.g. a valid D3DCOLOR could equal any DWORD sentinel).
+struct UniformCache {
+    struct IntField   { int   v = 0; bool set = false; };
+    struct DwordField { DWORD v = 0; bool set = false; };
+    struct FloatField { float v = 0; bool set = false; };
+
+    IntField   stage0_colorop   {};
+    IntField   stage0_colorarg1 {};
+    IntField   stage0_colorarg2 {};
+    IntField   stage0_alphaop   {};
+    IntField   stage0_alphaarg1 {};
+    IntField   stage0_alphaarg2 {};
+    DwordField texture_factor   {};
+    DwordField lod_bias_bits    {};
+    FloatField fog_start        {};
+    FloatField fog_end          {};
+    DwordField fog_color        {};
+    DwordField alpha_ref_bits   {};
+};
+static UniformCache g_ucache;
+
+static inline void uni1i(GLint loc, UniformCache::IntField& c, int val) {
+    if (loc != -1 && (!c.set || c.v != val)) {
+        glUniform1i(loc, val); c.v = val; c.set = true;
+    }
+}
+static inline void uni1f(GLint loc, UniformCache::FloatField& c, float val) {
+    if (loc != -1 && (!c.set || c.v != val)) {
+        glUniform1f(loc, val); c.v = val; c.set = true;
+    }
+}
+
 // Current FVF
 static DWORD g_current_fvf = 0;
 
@@ -689,6 +723,7 @@ static const VariantUniforms* ActivateVariant(const ShaderKey& key) {
         glUseProgram(prog);
         g_active_program     = prog;
         g_active_variant_key = k;
+        g_ucache = UniformCache{};  // Invalidate per-program uniform cache
     }
     return U;
 }
@@ -1531,7 +1566,8 @@ public:
 
         gl_set_matrix_uniform(U->mvp, &mvp);
 
-        if (U->texture_factor != -1) {
+        if (U->texture_factor != -1 && (!g_ucache.texture_factor.set || g_ucache.texture_factor.v != m_texture_factor)) {
+            g_ucache.texture_factor = {m_texture_factor, true};
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
@@ -1541,28 +1577,34 @@ public:
 
         if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
-            float lod_bias;
-            memcpy(&lod_bias, &bias_bits, sizeof(float));
-            lod_bias -= 0.75f;
-            glUniform1f(U->lod_bias, lod_bias);
+            if (!g_ucache.lod_bias_bits.set || g_ucache.lod_bias_bits.v != bias_bits) {
+                g_ucache.lod_bias_bits = {bias_bits, true};
+                float lod_bias;
+                memcpy(&lod_bias, &bias_bits, sizeof(float));
+                lod_bias -= 0.75f;
+                glUniform1f(U->lod_bias, lod_bias);
+            }
         }
 
         if (key.use_fog) {
-            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
-            float b   = ( m_fog_color        & 0xFF) / 255.0f;
-            glUniform3f(U->fog_color, r, g_c, b);
-            glUniform1f(U->fog_start, m_fog_start);
-            glUniform1f(U->fog_end,   m_fog_end);
+            if (!g_ucache.fog_color.set || g_ucache.fog_color.v != m_fog_color) {
+                g_ucache.fog_color = {m_fog_color, true};
+                float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+                float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+                float b   = ( m_fog_color        & 0xFF) / 255.0f;
+                glUniform3f(U->fog_color, r, g_c, b);
+            }
+            uni1f(U->fog_start, g_ucache.fog_start, m_fog_start);
+            uni1f(U->fog_end,   g_ucache.fog_end,   m_fog_end);
             gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
-        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
-        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
+        uni1i(U->stage0_colorop,   g_ucache.stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        uni1i(U->stage0_colorarg1, g_ucache.stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        uni1i(U->stage0_colorarg2, g_ucache.stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        uni1i(U->stage0_alphaop,   g_ucache.stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        uni1i(U->stage0_alphaarg1, g_ucache.stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        uni1i(U->stage0_alphaarg2, g_ucache.stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
         glBindBuffer(GL_ARRAY_BUFFER, m_current_vertex_buffer);
 
@@ -1628,8 +1670,11 @@ public:
             if (U->use_texture != -1) glUniform1i(U->use_texture, 0);
         }
 
-        if (key.use_alpha_test && U->alpha_ref != -1)
+        if (key.use_alpha_test && U->alpha_ref != -1 &&
+            (!g_ucache.alpha_ref_bits.set || g_ucache.alpha_ref_bits.v != (DWORD)m_alpha_ref)) {
+            g_ucache.alpha_ref_bits = {(DWORD)m_alpha_ref, true};
             glUniform1f(U->alpha_ref, (float)m_alpha_ref);
+        }
 
         GLenum type = GL_TRIANGLES;
         UINT vcount = 0;
@@ -1937,7 +1982,8 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         gl_set_matrix_uniform(U->mvp, &mvp);
 
-        if (U->texture_factor != -1) {
+        if (U->texture_factor != -1 && (!g_ucache.texture_factor.set || g_ucache.texture_factor.v != m_texture_factor)) {
+            g_ucache.texture_factor = {m_texture_factor, true};
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
@@ -1951,26 +1997,32 @@ static void ApplySamplerStates(DWORD Sampler) {
         // -0.75 offset compensates for this difference.
         if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
-            float lod_bias;
-            memcpy(&lod_bias, &bias_bits, sizeof(float));
-            lod_bias -= 0.75f;
-            glUniform1f(U->lod_bias, lod_bias);
+            if (!g_ucache.lod_bias_bits.set || g_ucache.lod_bias_bits.v != bias_bits) {
+                g_ucache.lod_bias_bits = {bias_bits, true};
+                float lod_bias;
+                memcpy(&lod_bias, &bias_bits, sizeof(float));
+                lod_bias -= 0.75f;
+                glUniform1f(U->lod_bias, lod_bias);
+            }
         }
 
-        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
-        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
+        uni1i(U->stage0_colorop,   g_ucache.stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        uni1i(U->stage0_colorarg1, g_ucache.stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        uni1i(U->stage0_colorarg2, g_ucache.stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        uni1i(U->stage0_alphaop,   g_ucache.stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        uni1i(U->stage0_alphaarg1, g_ucache.stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        uni1i(U->stage0_alphaarg2, g_ucache.stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
         if (key_up.use_fog) {
-            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
-            float b   = ( m_fog_color        & 0xFF) / 255.0f;
-            glUniform3f(U->fog_color, r, g_c, b);
-            glUniform1f(U->fog_start, m_fog_start);
-            glUniform1f(U->fog_end,   m_fog_end);
+            if (!g_ucache.fog_color.set || g_ucache.fog_color.v != m_fog_color) {
+                g_ucache.fog_color = {m_fog_color, true};
+                float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+                float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+                float b   = ( m_fog_color        & 0xFF) / 255.0f;
+                glUniform3f(U->fog_color, r, g_c, b);
+            }
+            uni1f(U->fog_start, g_ucache.fog_start, m_fog_start);
+            uni1f(U->fog_end,   g_ucache.fog_end,   m_fog_end);
             gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
@@ -2100,8 +2152,11 @@ static void ApplySamplerStates(DWORD Sampler) {
             if (U->use_texture != -1) CHECK_GL_ERROR(glUniform1i(U->use_texture, 0));
         }
 
-        if (key_up.use_alpha_test && U->alpha_ref != -1)
+        if (key_up.use_alpha_test && U->alpha_ref != -1 &&
+            (!g_ucache.alpha_ref_bits.set || g_ucache.alpha_ref_bits.v != (DWORD)m_alpha_ref)) {
+            g_ucache.alpha_ref_bits = {(DWORD)m_alpha_ref, true};
             CHECK_GL_ERROR(glUniform1f(U->alpha_ref, (float)m_alpha_ref));
+        }
 
         // Draw
         GLenum gl_primitive_type = GL_TRIANGLES;
@@ -2200,7 +2255,8 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         gl_set_matrix_uniform(U_diup->mvp, &mvp_diup);
 
-        if (U_diup->texture_factor != -1) {
+        if (U_diup->texture_factor != -1 && (!g_ucache.texture_factor.set || g_ucache.texture_factor.v != m_texture_factor)) {
+            g_ucache.texture_factor = {m_texture_factor, true};
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
@@ -2214,26 +2270,32 @@ static void ApplySamplerStates(DWORD Sampler) {
         // -0.75 offset compensates for this difference.
         if (U_diup->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
-            float lod_bias;
-            memcpy(&lod_bias, &bias_bits, sizeof(float));
-            lod_bias -= 0.75f;
-            glUniform1f(U_diup->lod_bias, lod_bias);
+            if (!g_ucache.lod_bias_bits.set || g_ucache.lod_bias_bits.v != bias_bits) {
+                g_ucache.lod_bias_bits = {bias_bits, true};
+                float lod_bias;
+                memcpy(&lod_bias, &bias_bits, sizeof(float));
+                lod_bias -= 0.75f;
+                glUniform1f(U_diup->lod_bias, lod_bias);
+            }
         }
 
-        if (U_diup->stage0_colorop   != -1) glUniform1i(U_diup->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
-        if (U_diup->stage0_colorarg1 != -1) glUniform1i(U_diup->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        if (U_diup->stage0_colorarg2 != -1) glUniform1i(U_diup->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        if (U_diup->stage0_alphaop   != -1) glUniform1i(U_diup->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        if (U_diup->stage0_alphaarg1 != -1) glUniform1i(U_diup->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        if (U_diup->stage0_alphaarg2 != -1) glUniform1i(U_diup->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
+        uni1i(U_diup->stage0_colorop,   g_ucache.stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        uni1i(U_diup->stage0_colorarg1, g_ucache.stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        uni1i(U_diup->stage0_colorarg2, g_ucache.stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        uni1i(U_diup->stage0_alphaop,   g_ucache.stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        uni1i(U_diup->stage0_alphaarg1, g_ucache.stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        uni1i(U_diup->stage0_alphaarg2, g_ucache.stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
         if (key_diup.use_fog) {
-            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
-            float b   = ( m_fog_color        & 0xFF) / 255.0f;
-            glUniform3f(U_diup->fog_color, r, g_c, b);
-            glUniform1f(U_diup->fog_start, m_fog_start);
-            glUniform1f(U_diup->fog_end,   m_fog_end);
+            if (!g_ucache.fog_color.set || g_ucache.fog_color.v != m_fog_color) {
+                g_ucache.fog_color = {m_fog_color, true};
+                float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+                float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+                float b   = ( m_fog_color        & 0xFF) / 255.0f;
+                glUniform3f(U_diup->fog_color, r, g_c, b);
+            }
+            uni1f(U_diup->fog_start, g_ucache.fog_start, m_fog_start);
+            uni1f(U_diup->fog_end,   g_ucache.fog_end,   m_fog_end);
             gl_set_matrix_uniform(U_diup->view_model, &view_model_diup);
         }
 
@@ -2404,8 +2466,11 @@ static void ApplySamplerStates(DWORD Sampler) {
             if (U_diup->use_texture != -1) CHECK_GL_ERROR(glUniform1i(U_diup->use_texture, 0));
         }
 
-        if (key_diup.use_alpha_test && U_diup->alpha_ref != -1)
+        if (key_diup.use_alpha_test && U_diup->alpha_ref != -1 &&
+            (!g_ucache.alpha_ref_bits.set || g_ucache.alpha_ref_bits.v != (DWORD)m_alpha_ref)) {
+            g_ucache.alpha_ref_bits = {(DWORD)m_alpha_ref, true};
             CHECK_GL_ERROR(glUniform1f(U_diup->alpha_ref, (float)m_alpha_ref));
+        }
 
         // Stage 1 / Lightmap setup
         if (key_diup.use_lightmap) {
@@ -2949,7 +3014,8 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         gl_set_matrix_uniform(U->mvp, &mvp);
 
-        if (U->texture_factor != -1) {
+        if (U->texture_factor != -1 && (!g_ucache.texture_factor.set || g_ucache.texture_factor.v != m_texture_factor)) {
+            g_ucache.texture_factor = {m_texture_factor, true};
             float r = ((m_texture_factor >> 16) & 0xFF) / 255.0f;
             float g = ((m_texture_factor >> 8) & 0xFF) / 255.0f;
             float b = (m_texture_factor & 0xFF) / 255.0f;
@@ -2963,26 +3029,32 @@ static void ApplySamplerStates(DWORD Sampler) {
         // -0.75 offset compensates for this difference.
         if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
-            float lod_bias;
-            memcpy(&lod_bias, &bias_bits, sizeof(float));
-            lod_bias -= 0.75f;
-            glUniform1f(U->lod_bias, lod_bias);
+            if (!g_ucache.lod_bias_bits.set || g_ucache.lod_bias_bits.v != bias_bits) {
+                g_ucache.lod_bias_bits = {bias_bits, true};
+                float lod_bias;
+                memcpy(&lod_bias, &bias_bits, sizeof(float));
+                lod_bias -= 0.75f;
+                glUniform1f(U->lod_bias, lod_bias);
+            }
         }
 
-        if (U->stage0_colorop   != -1) glUniform1i(U->stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
-        if (U->stage0_colorarg1 != -1) glUniform1i(U->stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
-        if (U->stage0_colorarg2 != -1) glUniform1i(U->stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
-        if (U->stage0_alphaop   != -1) glUniform1i(U->stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
-        if (U->stage0_alphaarg1 != -1) glUniform1i(U->stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
-        if (U->stage0_alphaarg2 != -1) glUniform1i(U->stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
+        uni1i(U->stage0_colorop,   g_ucache.stage0_colorop,   (int)g_texture_stage_states[0][D3DTSS_COLOROP]);
+        uni1i(U->stage0_colorarg1, g_ucache.stage0_colorarg1, (int)g_texture_stage_states[0][D3DTSS_COLORARG1]);
+        uni1i(U->stage0_colorarg2, g_ucache.stage0_colorarg2, (int)g_texture_stage_states[0][D3DTSS_COLORARG2]);
+        uni1i(U->stage0_alphaop,   g_ucache.stage0_alphaop,   (int)g_texture_stage_states[0][D3DTSS_ALPHAOP]);
+        uni1i(U->stage0_alphaarg1, g_ucache.stage0_alphaarg1, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG1]);
+        uni1i(U->stage0_alphaarg2, g_ucache.stage0_alphaarg2, (int)g_texture_stage_states[0][D3DTSS_ALPHAARG2]);
 
         if (key_di.use_fog) {
-            float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
-            float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
-            float b   = ( m_fog_color        & 0xFF) / 255.0f;
-            glUniform3f(U->fog_color, r, g_c, b);
-            glUniform1f(U->fog_start, m_fog_start);
-            glUniform1f(U->fog_end,   m_fog_end);
+            if (!g_ucache.fog_color.set || g_ucache.fog_color.v != m_fog_color) {
+                g_ucache.fog_color = {m_fog_color, true};
+                float r   = ((m_fog_color >> 16) & 0xFF) / 255.0f;
+                float g_c = ((m_fog_color >> 8)  & 0xFF) / 255.0f;
+                float b   = ( m_fog_color        & 0xFF) / 255.0f;
+                glUniform3f(U->fog_color, r, g_c, b);
+            }
+            uni1f(U->fog_start, g_ucache.fog_start, m_fog_start);
+            uni1f(U->fog_end,   g_ucache.fog_end,   m_fog_end);
             gl_set_matrix_uniform(U->view_model, &view_model);
         }
 
@@ -3108,8 +3180,11 @@ static void ApplySamplerStates(DWORD Sampler) {
             glActiveTexture(GL_TEXTURE0);
         }
 
-        if (key_di.use_alpha_test && U->alpha_ref != -1)
+        if (key_di.use_alpha_test && U->alpha_ref != -1 &&
+            (!g_ucache.alpha_ref_bits.set || g_ucache.alpha_ref_bits.v != (DWORD)m_alpha_ref)) {
+            g_ucache.alpha_ref_bits = {(DWORD)m_alpha_ref, true};
             glUniform1f(U->alpha_ref, (float)m_alpha_ref);
+        }
 
         // Draw
         GLenum gl_primitive_type = GL_TRIANGLES;
