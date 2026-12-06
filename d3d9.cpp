@@ -134,6 +134,10 @@ vec3 calcPointLight(vec3 lightPos, vec4 lightDiffuse, vec3 lightAmbient,
 #endif // USE_LIGHTING
 
 void main() {
+    // Note: v_position_world is always computed even for XYZRHW (where a_position.w = rhw, not 1.0).
+    // Clip plane test uses this value. XYZRHW + clip plane is semantically invalid (XYZRHW coordinates
+    // are screen-space, not world-space). If this becomes an issue, clip plane
+    // test must skip for XYZRHW vertices (check D3DFVF_XYZRHW in C++ before enabling clip plane).
     v_position_world = u_world * a_position;
     gl_Position = u_mvp * a_position;
 
@@ -146,9 +150,14 @@ void main() {
 
 #ifdef USE_LIGHTING
     {
+        // D3D9 FFP per-vertex lighting formula
         vec3 world_pos = (u_world * a_position).xyz;
         vec3 world_normal = normalize(mat3(u_world) * a_normal);
+
+        // Global ambient: Material.Ambient * GlobalAmbient
         vec3 lit_color = u_material_ambient.rgb * u_global_ambient;
+
+        // Per-light contributions (up to 3 point lights)
         if (u_light0_enabled) {
             lit_color += calcPointLight(u_light0_position, u_light0_diffuse, u_light0_ambient,
                                         u_light0_attenuation, u_light0_range, world_pos, world_normal);
@@ -168,6 +177,7 @@ void main() {
 #endif
 
 #ifdef USE_FOG
+    // Fog: pass eye-space Z to fragment shader for per-pixel fog (D3D9 table fog)
     {
         vec4 view_pos = u_view_model * a_position;
         v_eye_depth = abs(view_pos.z);
@@ -205,28 +215,34 @@ static const char* fragment_shader_source = R"(
     uniform float u_lod_bias;
 
 #ifdef USE_FOG
+    // Fog (per-pixel, matches D3D9 table fog)
     uniform float u_fog_start;
     uniform float u_fog_end;
     uniform vec3 u_fog_color;
     varying float v_eye_depth;
 #endif
 
+    // Helper function to select texture argument source
     vec4 selectTextureArg(int arg) {
-        if (arg == 0) return v_color;
-        if (arg == 1) return v_color;
-        if (arg == 2) {
+        // D3DTA_DIFFUSE = 0, D3DTA_CURRENT = 1, D3DTA_TEXTURE = 2, D3DTA_TFACTOR = 3
+        // Note: In GLSL ES 2.0, we can't use bitwise operations, but D3DTA values are already 0-6
+        if (arg == 0) return v_color; // D3DTA_DIFFUSE
+        if (arg == 1) return v_color; // D3DTA_CURRENT (for stage 0, same as DIFFUSE)
+        if (arg == 2) { // D3DTA_TEXTURE
+            // Only sample texture if it's actually being used
             if (u_use_texture) {
                 return texture2D(u_texture, v_texcoord, u_lod_bias);
             } else {
                 return vec4(1.0);
             }
         }
-        if (arg == 3) return u_texture_factor;
-        return vec4(1.0);
+        if (arg == 3) return u_texture_factor; // D3DTA_TFACTOR
+        return vec4(1.0); // Default
     }
 
     void main() {
 #ifdef USE_CLIP_PLANE
+        // Clip plane test (shader-based, replaces hardware clip planes for WebGL)
         {
             float clip_dist = dot(v_position_world.xyz, u_clip_plane.xyz) + u_clip_plane.w;
             if (clip_dist < 0.0) discard;
@@ -238,12 +254,15 @@ static const char* fragment_shader_source = R"(
             tex_color = texture2D(u_texture, v_texcoord, u_lod_bias);
         }
 
+        // Stage 0: Always process texture stage states (faithful D3D9 conversion)
         vec4 stage0_color;
         float stage0_alpha;
 
+        // Process COLOR operation
         vec4 colorArg1 = selectTextureArg(u_stage0_colorarg1);
         vec4 colorArg2 = selectTextureArg(u_stage0_colorarg2);
 
+        // D3DTOP: SELECTARG1=2, SELECTARG2=3, MODULATE=4, MODULATE2X=5
         if (u_stage0_colorop == 2) {
             stage0_color.rgb = colorArg1.rgb;
         } else if (u_stage0_colorop == 3) {
@@ -253,9 +272,11 @@ static const char* fragment_shader_source = R"(
         } else if (u_stage0_colorop == 5) {
             stage0_color.rgb = clamp(colorArg1.rgb * colorArg2.rgb * 2.0, 0.0, 1.0);
         } else {
+            // Default: MODULATE
             stage0_color.rgb = colorArg1.rgb * colorArg2.rgb;
         }
 
+        // Process ALPHA operation
         vec4 alphaArg1 = selectTextureArg(u_stage0_alphaarg1);
         vec4 alphaArg2 = selectTextureArg(u_stage0_alphaarg2);
 
@@ -266,23 +287,37 @@ static const char* fragment_shader_source = R"(
         } else if (u_stage0_alphaop == 4) {
             stage0_alpha = alphaArg1.a * alphaArg2.a;
         } else {
+            // Default: MODULATE
             stage0_alpha = alphaArg1.a * alphaArg2.a;
         }
 
         vec4 final_color = vec4(stage0_color.rgb, stage0_alpha);
 
 #ifdef USE_LIGHTMAP
+        // Apply lightmap if enabled (Stage 1)
         if (u_use_lightmap) {
             vec4 lightmap = texture2D(u_texture_lm, v_texcoord1, u_lod_bias);
-            if (u_stage1_op == 11) {
+
+            // D3DTOP values:
+            // 4 = MODULATE (x1)
+            // 5 = MODULATE2X (x2)
+            // 6 = MODULATE4X (x4)
+            // 8 = ADDSIGNED  (result = arg1 + arg2 - 0.5, signed additive blend)
+            // 11 = ADDSMOOTH (result = arg1 + arg2 - arg1*arg2, reflection-like blend)
+
+            if (u_stage1_op == 11) { // ADDSMOOTH
+                 // AddSmooth: dest + src - dest*src = dest + src*(1-dest)
                  final_color.rgb = final_color.rgb + lightmap.rgb - (final_color.rgb * lightmap.rgb);
-            } else if (u_stage1_op == 8) {
+            } else if (u_stage1_op == 8) { // ADDSIGNED
+                 // AddSigned: dest + src - 0.5 (biased additive blend)
                  final_color.rgb = clamp(final_color.rgb + lightmap.rgb - 0.5, 0.0, 1.0);
-            } else if (u_stage1_op == 6) {
+            } else if (u_stage1_op == 6) { // MODULATE4X
+                 // saturate(SceneColor * Lightmap * 4): prevents white-out in bright areas
+                 // while keeping dark areas dark
                  final_color.rgb = clamp(final_color.rgb * lightmap.rgb * 4.0, 0.0, 1.0);
-            } else if (u_stage1_op == 5) {
+            } else if (u_stage1_op == 5) { // MODULATE2X
                  final_color.rgb = clamp(final_color.rgb * lightmap.rgb * 2.0, 0.0, 1.0);
-            } else {
+            } else { // Default/MODULATE (4)
                  final_color.rgb *= lightmap.rgb;
             }
         }
@@ -295,6 +330,7 @@ static const char* fragment_shader_source = R"(
 #endif
 
 #ifdef USE_FOG
+        // Apply fog (per-pixel linear fog, matches D3D9 table fog)
         {
             float fog_factor = clamp((u_fog_end - v_eye_depth) / (u_fog_end - u_fog_start), 0.0, 1.0);
             final_color.rgb = mix(u_fog_color, final_color.rgb, fog_factor);
@@ -1558,6 +1594,9 @@ public:
         }
 
         if (!has_xyzrhw) {
+            // D3D9 auto-detects mirrored transforms (negative determinant) and flips culling.
+            // WebGL doesn't, so we detect it per draw call. Y-flip also reverses winding.
+            // XOR: exactly one flip -> CCW, both or neither -> CW.
             bool mirror = (det3x3(view_model) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
@@ -1575,6 +1614,10 @@ public:
             glUniform4f(U->texture_factor, r, g, b, a);
         }
 
+        // Set mipmap LOD bias (D3D9 stores float as DWORD via type-punning).
+        // WebGL/OpenGL's LOD calculation uses a "max" rule that tends to select
+        // lower-res mip levels compared to D3D9 on the same hardware. An additional
+        // -0.75 offset compensates for this difference.
         if (U->lod_bias != -1) {
             DWORD bias_bits = g_sampler_states[0][D3DSAMP_MIPMAPLODBIAS];
             if (!g_ucache.lod_bias_bits.set || g_ucache.lod_bias_bits.v != bias_bits) {
@@ -1636,6 +1679,7 @@ public:
             glDisableVertexAttribArray(ATTRIB_COLOR);
             glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
         } else {
+            // Always set world matrix for clip plane (v_position_world) even without lighting
             gl_set_matrix_uniform(U->world, &m_world);
             if (has_diffuse) {
                 glEnableVertexAttribArray(ATTRIB_COLOR);
@@ -1974,6 +2018,9 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         // Winding detection: D3D9 auto-flips culling for mirrored transforms; we emulate it
         if (!(g_current_fvf & D3DFVF_XYZRHW)) {
+            // D3D9 auto-detects mirrored transforms (negative determinant) and flips culling.
+            // WebGL doesn't, so we detect it per draw call. Y-flip also reverses winding.
+            // XOR: exactly one flip -> CCW, both or neither -> CW.
             bool mirror = (det3x3(view_model) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
@@ -2097,6 +2144,7 @@ static void ApplySamplerStates(DWORD Sampler) {
             CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
             CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
         } else {
+            // Always set world matrix for clip plane (v_position_world) even without lighting
             gl_set_matrix_uniform(U->world, &m_world);
 
             if (has_diffuse) {
@@ -2247,6 +2295,9 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         // Winding detection: D3D9 auto-flips culling for mirrored transforms; we emulate it
         if (!(g_current_fvf & D3DFVF_XYZRHW)) {
+            // D3D9 auto-detects mirrored transforms (negative determinant) and flips culling.
+            // WebGL doesn't, so we detect it per draw call. Y-flip also reverses winding.
+            // XOR: exactly one flip -> CCW, both or neither -> CW.
             bool mirror = (det3x3(view_model_diup) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
@@ -2410,6 +2461,7 @@ static void ApplySamplerStates(DWORD Sampler) {
             CHECK_GL_ERROR(glDisableVertexAttribArray(ATTRIB_COLOR));
             CHECK_GL_ERROR(glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f));
         } else {
+            // Always set world matrix for clip plane (v_position_world) even without lighting
             gl_set_matrix_uniform(U_diup->world, &m_world);
 
             if (has_diffuse) {
@@ -3006,6 +3058,9 @@ static void ApplySamplerStates(DWORD Sampler) {
 
         // Winding detection: D3D9 auto-flips culling for mirrored transforms; we emulate it
         if (!has_xyzrhw) {
+            // D3D9 auto-detects mirrored transforms (negative determinant) and flips culling.
+            // WebGL doesn't, so we detect it per draw call. Y-flip also reverses winding.
+            // XOR: exactly one flip -> CCW, both or neither -> CW.
             bool mirror = (det3x3(view_model) < 0.0f);
             glFrontFace((mirror != m_fbo_rendering) ? GL_CCW : GL_CW);
         } else {
@@ -3099,6 +3154,7 @@ static void ApplySamplerStates(DWORD Sampler) {
             glDisableVertexAttribArray(ATTRIB_COLOR);
             glVertexAttrib4f(ATTRIB_COLOR, 1.0f, 1.0f, 1.0f, 1.0f);
         } else {
+            // Always set world matrix for clip plane (v_position_world) even without lighting
             gl_set_matrix_uniform(U->world, &m_world);
             glDisableVertexAttribArray(ATTRIB_NORMAL);
             glVertexAttrib3f(ATTRIB_NORMAL, 0.0f, 0.0f, 1.0f);

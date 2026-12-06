@@ -26,7 +26,8 @@ Drop-in D3D9 headers and a single `.cpp` file that translates D3D9 API calls to 
 - **Texture Stage States** — Stage 0 color/alpha ops (MODULATE, MODULATE2X, SELECTARG), Stage 1 lightmap blending (MODULATE, MODULATE2X, MODULATE4X, ADDSIGNED, ADDSMOOTH)
 - **Render-to-Texture** — FBO-based with automatic Y-flip handling (D3D top-down vs GL bottom-up)
 - **Clip Plane Emulation** — Fragment shader `discard` (WebGL has no hardware clip planes)
-- **State Caching** — Texture bindings, shader programs, sampler states, viewport/scissor to minimize WebGL API overhead
+- **Shader Variants** — FFP features that are on or off per draw (fog, lighting, lightmap, clip plane, alpha test, render-to-texture Y-flip) are compiled out with `#ifdef` instead of branched on at runtime; each combination is compiled the first time a draw needs it
+- **State Caching** — Texture bindings, shader program, sampler states, viewport/scissor, and per-draw uniform values (stage 0 ops/args, texture factor, LOD bias, fog, alpha ref) to skip redundant WebGL calls
 - **GL Interop** — `extern "C"` API to access underlying GL texture IDs for hybrid rendering
 - **Canvas Selector** — Configurable target canvas via overloaded `CreateDevice`
 
@@ -43,8 +44,8 @@ D3D9 Application Code (C++)
    └──────────┬───────────┘
               │
    ┌──────────┴──────┐
-   │    d3d9.cpp     │  WebGL 2.0 implementation (~3,400 lines)
-   │                 │  - GLSL vertex/fragment shaders (FFP emulation)
+   │    d3d9.cpp     │  WebGL 2.0 implementation (~3,600 lines)
+   │                 │  - GLSL FFP shaders (up to 64 variants)
    │                 │  - Texture management (upload, format conversion)
    │                 │  - Render state → GL state mapping
    │                 │  - FBO render targets, clip planes, stencil
@@ -225,7 +226,8 @@ This wrapper was developed as part of porting [GunZ: The Duel](https://en.wikipe
 ## ⚠️ Limitations
 
 - **FFP only** — No programmable vertex/pixel shaders. The wrapper reports `VertexShaderVersion = 0` to force applications into FFP code paths.
-- **Single shader** — All FFP states are handled by one vertex + one fragment shader. Complex multi-pass techniques may need adaptation.
+- **One shader source, up to 64 variants** — All FFP states are handled by one vertex + one fragment shader source, compiled into variants keyed by 6 on/off features (fog, lighting, lightmap, clip plane, alpha test, render-to-texture Y-flip). There are at most 2^6 = 64 variants, and each is compiled the first time a draw uses that combination, so that first draw can stall briefly while the browser compiles and links it. Complex multi-pass techniques may need adaptation.
+- **No clip plane with `D3DFVF_XYZRHW`** — The clip plane is tested against the world-space position (world matrix × vertex position). Pre-transformed (`XYZRHW`) vertices carry screen coordinates, so the test is not meaningful for them. Keep `D3DRS_CLIPPLANEENABLE` off for `XYZRHW` draws.
 - **3 point lights max** — Hardcoded limit in the GLSL shader. Directional and spot lights are not implemented.
 - **`D3DXMatrixInverse` is a stub** — Returns identity. Applications relying on matrix inversion should provide their own implementation.
 - **Stream 0 only** — Multi-stream vertex buffer binding is not supported.
