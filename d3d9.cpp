@@ -1532,7 +1532,7 @@ public:
         key.use_fog        = m_fog_enabled && !has_xyzrhw;
         key.use_lighting   = has_normal && !has_xyzrhw && (bool)m_render_states[D3DRS_LIGHTING];
         key.use_clip_plane = m_clip_plane_enabled;
-        key.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw;
+        key.use_alpha_test = m_alpha_test_enabled;
         key.use_lightmap   = false;
         key.use_fbo_flip   = m_fbo_rendering;
         const VariantUniforms* U = ActivateVariant(key);
@@ -1872,7 +1872,7 @@ static void ApplySamplerStates(DWORD Sampler) {
         key_up.use_fog        = m_fog_enabled && !has_xyzrhw_up;
         key_up.use_lighting   = has_normal_up && !has_xyzrhw_up && (bool)m_render_states[D3DRS_LIGHTING];
         key_up.use_clip_plane = m_clip_plane_enabled;
-        key_up.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw_up;
+        key_up.use_alpha_test = m_alpha_test_enabled;
         key_up.use_lightmap   = false;
         key_up.use_fbo_flip   = m_fbo_rendering;
         const VariantUniforms* U_up = ActivateVariant(key_up);
@@ -2212,8 +2212,8 @@ static void ApplySamplerStates(DWORD Sampler) {
         key_diup.use_fog        = m_fog_enabled && !has_xyzrhw_diup;
         key_diup.use_lighting   = has_normal_diup && !has_xyzrhw_diup && (bool)m_render_states[D3DRS_LIGHTING];
         key_diup.use_clip_plane = m_clip_plane_enabled;
-        key_diup.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw_diup;
-        key_diup.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count_diup > 1) && !has_xyzrhw_diup;
+        key_diup.use_alpha_test = m_alpha_test_enabled;
+        key_diup.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count_diup > 1);
         key_diup.use_fbo_flip   = m_fbo_rendering;
         const VariantUniforms* U_diup = ActivateVariant(key_diup);
         if (!U_diup) return -1;
@@ -2970,8 +2970,8 @@ static void ApplySamplerStates(DWORD Sampler) {
         key_di.use_fog        = m_fog_enabled && !has_xyzrhw;
         key_di.use_lighting   = has_normal && !has_xyzrhw && (bool)m_render_states[D3DRS_LIGHTING];
         key_di.use_clip_plane = m_clip_plane_enabled;
-        key_di.use_alpha_test = m_alpha_test_enabled && !has_xyzrhw;
-        key_di.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count > 1) && !has_xyzrhw;
+        key_di.use_alpha_test = m_alpha_test_enabled;
+        key_di.use_lightmap   = (g_texture_stages[1] != 0) && (tex_count > 1);
         key_di.use_fbo_flip   = m_fbo_rendering;
         const VariantUniforms* U = ActivateVariant(key_di);
         if (!U) return -1;
