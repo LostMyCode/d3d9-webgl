@@ -173,7 +173,8 @@ void main() {
         v_color = vec4(clamp(lit_color, 0.0, 1.0), u_material_diffuse.a);
     }
 #else
-    v_color = a_color;
+    // D3DCOLOR is B,G,R,A in memory and is uploaded as-is, so swizzle here.
+    v_color = a_color.bgra;
 #endif
 
 #ifdef USE_FOG
@@ -2217,27 +2218,6 @@ static void ApplySamplerStates(DWORD Sampler) {
         
         size_t total_size = stride * vertex_count;
 
-        // Convert BGRA vertex colors to RGBA if needed
-        bool converted = false;
-        static std::vector<uint8_t> converted_data;
-        if (has_diffuse) {
-            converted_data.resize(total_size);
-            memcpy(converted_data.data(), pVertexStreamZeroData, total_size);
-            
-            // Swap R and B in each vertex's color (BGRA -> RGBA)
-            // [WASM] Restore Red-Blue swap for vertex colors (BGRA -> RGBA)
-            for (UINT i = 0; i < vertex_count; ++i) {
-                uint8_t* color_ptr = converted_data.data() + (i * stride) + color_offset;
-                std::swap(color_ptr[0], color_ptr[2]); 
-                
-                // Removed: Force Alpha to 255 if it's 0
-                // This was breaking opacity functionality for UI elements (glow effects, etc.)
-                // D3D9 FFP respects alpha=0 for transparency when D3DFVF_DIFFUSE is specified
-            }
-            vertex_data = converted_data.data();
-            converted = true;
-        }
-
         // Upload to VBO - Use persistent buffer for better performance
         if (total_size > g_up_vbo_size) {
             // Buffer too small, reallocate with 2x growth strategy
@@ -2515,21 +2495,6 @@ static void ApplySamplerStates(DWORD Sampler) {
         
         size_t total_v_size = stride * NumVertices;
         
-        // BGRA -> RGBA conversion
-        static std::vector<uint8_t> converted_v_data;
-        if (has_diffuse) {
-            converted_v_data.resize(total_v_size);
-            memcpy(converted_v_data.data(), pVertexStreamZeroData, total_v_size);
-             for (UINT i = 0; i < NumVertices; ++i) {
-                uint8_t* color_ptr = converted_v_data.data() + (i * stride) + color_offset;
-                std::swap(color_ptr[0], color_ptr[2]);
-                // D3D9 FFP respects alpha=0 for transparency when D3DFVF_DIFFUSE is specified.
-                // Do NOT force alpha=255 here; doing so breaks opacity for UI elements and glow effects.
-                // (Aligned with DrawPrimitiveUP behavior.)
-            }
-            vertex_data = converted_v_data.data();
-        }
-
         // Upload Vertices - Use persistent buffer for better performance
         if (total_v_size > g_up_vbo_size) {
             // Buffer too small, reallocate with 2x growth strategy
