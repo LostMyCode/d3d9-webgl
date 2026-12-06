@@ -133,10 +133,10 @@ uint16_t g_cubeIndices[] = {
      8,  9, 10,   8, 10, 11,
     // Bottom
     12, 13, 14,  12, 14, 15,
-    // Left
-    16, 17, 18,  16, 18, 19,
-    // Right
-    20, 21, 22,  20, 22, 23,
+    // Left (clockwise as seen from outside, so D3D9's default culling keeps it)
+    16, 18, 17,  16, 19, 18,
+    // Right (clockwise as seen from outside)
+    20, 22, 21,  20, 23, 22,
 };
 
 void main_loop() {
